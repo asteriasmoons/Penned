@@ -61,6 +61,9 @@ struct AccountSettingsView: View {
                     }
 
                     if accounts.accountContainer != nil {
+                        if !accounts.savedAccountChoices.isEmpty {
+                            accountButton(accounts.currentUser == nil ? "Saved Accounts" : "Switch Account", icon: "arrowsprofile") { sheet = .signIn }
+                        }
                         accountButton("Add Account", icon: "addwavy") { sheet = .accounts }
                     } else {
                         accountButton("Retry Account Storage", icon: "arrowsprofile", action: accounts.retryStorage)

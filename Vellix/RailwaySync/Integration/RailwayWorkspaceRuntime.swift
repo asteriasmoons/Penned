@@ -11,7 +11,9 @@ extension RailwayWorkspaceRoute {
         do {
             if try database.read({try RailwayMigrationFence.owner(in:$0)}) != nil{return .blocked}
             let log=try RailwayMigrationLogStore(database:database,libraryID:database.libraryID)
-            guard let state=try log.state() else{return .legacy}
+            let retired=try PennedCloudRollout.isRetired(database:database,libraryID:database.libraryID)
+            guard let state=try log.state() else{return retired ? .blocked : .legacy}
+            if retired,state.phase != .cutover{return .blocked}
             let storedOwner=try database.read {db in try String.fetchOne(db,sql:"SELECT ownerKey FROM libraries WHERE id=?",arguments:[database.libraryID])}
             let valid = storedOwner==ownerKey && (try? RailwayActivationPermit.restore(state,libraryID:database.libraryID,ownerKey:ownerKey)) != nil
             return select(local:false,phase:state.phase.rawValue,verified:valid)

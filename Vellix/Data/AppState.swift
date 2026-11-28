@@ -101,6 +101,16 @@ final class AppState: ObservableObject {
     }
 
     var currentAccountIdentity: AccountIdentity? { currentUser?.identity }
+
+    // Available even when no account is active. Saved accounts are not new
+    // sign-ins: activation verifies the original provider identity.
+    var savedAccountChoices: [AuthUser] {
+        savedAccounts.filter { user in
+            guard let identity = user.identity else { return false }
+            return identity != currentAccountIdentity && !user.remoteAuthDeleted
+        }
+    }
+
     
     private var bootstrapTask: Task<Void, Never>?
     private var bootstrapRequest = UUID()
@@ -319,6 +329,7 @@ final class AppState: ObservableObject {
         defer { isWorking = false;startCloudAuthentication() }
         cloudAuthenticationTask?.cancel();cloudAuthenticationTask=nil;pendingCloudAppleProof=nil
         bootstrapTask?.cancel()
+        validationTask?.cancel()
         syncRequest = UUID()
         syncTask?.cancel()
         do {
@@ -328,6 +339,7 @@ final class AppState: ObservableObject {
             try? await railwayAccount.disconnect()
             hasBootstrapped = true
             status = .signedOut
+            reloadAccounts()
             syncState = ""
             errorMessage = nil
         } catch { errorMessage = error.localizedDescription }

@@ -39,17 +39,20 @@ struct MoodBarSettingsRequest: Identifiable, Equatable {
 struct MoodBarSettingsSheet: View {
     let request: MoodBarSettingsRequest
     let session: TipTapEditorSession
+    var canEdit: () -> Bool
     @Environment(\.dismiss) private var dismiss
     @State private var draft: MoodBarSettings
 
-    init(request: MoodBarSettingsRequest, session: TipTapEditorSession) {
+    init(request: MoodBarSettingsRequest, session: TipTapEditorSession, canEdit: @escaping () -> Bool = { true }) {
         self.request = request
         self.session = session
+        self.canEdit = canEdit
         _draft = State(initialValue: request.settings)
     }
 
     private func color(_ path: WritableKeyPath<MoodBarSettings, String>, key: String) -> Binding<Color> {
         Binding(get: { Color(vellixHex: draft[keyPath: path]) }, set: { color in
+            guard canEdit() else { return }
             let hex = color.vellixHexString(fallback: draft[keyPath: path])
             draft[keyPath: path] = hex
             session.moodBarSetAttr(blockID: request.blockID, key: key, value: hex)
@@ -64,7 +67,8 @@ struct MoodBarSettingsSheet: View {
                         MoodBarPreview(settings: draft).frame(maxWidth: .infinity)
                         if draft.width == "half" { Color.clear.frame(maxWidth: .infinity).frame(height: 1) }
                     }
-                    Picker("Size", selection: Binding(get: { draft.width }, set: { value in
+                    Picker("Size", selection: Binding<String>(get: { draft.width }, set: { value in
+                        guard canEdit() else { return }
                         draft.width = value
                         session.moodBarSetAttr(blockID: request.blockID, key: "width", value: value)
                     })) {
@@ -84,6 +88,7 @@ struct MoodBarSettingsSheet: View {
                     Stepper("Border Thickness: \(draft.borderWidth)", value: Binding(
                         get: { draft.borderWidth },
                         set: { value in
+                            guard canEdit() else { return }
                             draft.borderWidth = value
                             session.moodBarSetAttr(blockID: request.blockID, key: "borderWidth", value: value)
                         }), in: 0...8)

@@ -234,6 +234,19 @@ nonisolated final class RailwayJournal:@unchecked Sendable {
             try db.execute(sql:"DELETE FROM railwayNativeRowOutbox WHERE libraryID=? AND deviceID=? AND batchID=?",arguments:[libraryID,deviceID,batch.id])
         }
     }
+    // Definitive validation rejection of an adoption-only conditional batch
+    // must not strand the entire device behind its pre-cutover outbox. The
+    // original package and copied bytes remain available in recovery.
+    func retainRejectedAdoption(_ batch:RailwayNativePendingBatch)throws{
+        guard !batch.package.rows.isEmpty,batch.package.rows.allSatisfy({$0.baseRevision != nil}) else{throw RailwayError.invalidParameter}
+        try database.writeMetadata{db in
+            try check(db)
+            let bytes=try RailwayJSON.encoder.encode(batch)
+            guard try Data.fetchOne(db,sql:"SELECT payload FROM railwayNativeRowOutbox WHERE libraryID=? AND deviceID=? AND batchID=?",arguments:[libraryID,deviceID,batch.id])==bytes else{throw RailwayError.staleCheckpoint}
+            try db.execute(sql:"INSERT OR IGNORE INTO railwayRecovery VALUES(?,?,?,?,?)",arguments:[libraryID,deviceID,"native:"+batch.id,bytes,Date().timeIntervalSince1970])
+            try db.execute(sql:"DELETE FROM railwayNativeRowOutbox WHERE libraryID=? AND deviceID=? AND batchID=?",arguments:[libraryID,deviceID,batch.id])
+        }
+    }
     func localDiagnostics()throws->RailwayLocalDiagnostics{
         try database.read{db in
             try check(db)

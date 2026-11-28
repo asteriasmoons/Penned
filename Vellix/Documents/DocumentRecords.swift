@@ -262,6 +262,7 @@ nonisolated enum DocumentSummarySort: Sendable {
     case updated
     case created
     case title
+    case opened
 }
 
 enum SnapshotReason: String, Codable, CaseIterable {

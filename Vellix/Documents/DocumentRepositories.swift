@@ -371,6 +371,17 @@ final class DocumentRepository: @unchecked Sendable {
                 keyset = " AND (title COLLATE LOCALIZED_STANDARD > ? OR (title = ? COLLATE LOCALIZED_STANDARD AND id > ?))"
                 keysetArguments = [cursor.title, cursor.title, cursor.id]
             }
+        case .opened:
+            order = "lastOpenedAt DESC, id ASC"
+            if let cursor {
+                if let opened = cursor.lastOpenedAt {
+                    keyset = " AND (lastOpenedAt < ? OR (lastOpenedAt = ? AND id > ?) OR lastOpenedAt IS NULL)"
+                    keysetArguments = [opened, opened, cursor.id]
+                } else {
+                    keyset = " AND lastOpenedAt IS NULL AND id > ?"
+                    keysetArguments = [cursor.id]
+                }
+            }
         }
         let sql = "SELECT \(DocumentSummary.columns) FROM documents WHERE \(whereClause)\(keyset) ORDER BY \(order) LIMIT ?"
         var arguments = baseArguments
@@ -458,6 +469,47 @@ final class DocumentRepository: @unchecked Sendable {
         try paginate(
             base: "\(LibraryAccess.spaces()) AND parentDocumentID IS NULL AND templateID IS NULL AND isTrashed = 0 AND isArchived = 0 AND dailyNoteDate IS NOT NULL AND (? IS NULL OR spaceID = ?)",
             baseArguments: [spaceID, spaceID], query: query, searchesBody: searchesBody, sort: sort, after: cursor, limit: limit)
+    }
+
+    func collectionSummaries(sort: DocumentSummarySort = .updated, query: String = "", searchesBody: Bool = false,
+                             after cursor: DocumentSummary? = nil, limit: Int) throws -> [DocumentSummary] {
+        // Reuse indexed collection references; older, not-yet-indexed documents
+        // fall back to SQLite's structured JSON traversal without fetching bodies.
+        try paginate(base: """
+            \(LibraryAccess.spaces()) AND parentDocumentID IS NULL AND templateID IS NULL
+            AND isTrashed = 0 AND isArchived = 0 AND (? IS NULL OR spaceID = ?)
+            AND EXISTS (
+                SELECT 1 FROM collections c JOIN documents owner ON owner.id = c.documentID
+                WHERE owner.spaceID = documents.spaceID AND owner.isTrashed = 0 AND owner.isArchived = 0
+                  AND (c.documentID = documents.id OR c.id IN (
+                    SELECT value FROM json_each(COALESCE(
+                        (SELECT collectionIDs FROM documentPreviewDescriptors
+                         WHERE documentID = documents.id AND descriptorVersion = ?),
+                        (WITH RECURSIVE blocks(value) AS (
+                            SELECT CASE WHEN json_valid(documents.tipTapJSON) THEN documents.tipTapJSON ELSE '{}' END
+                            UNION ALL
+                            SELECT child.value FROM blocks, json_each(blocks.value, '$.content') child WHERE child.type = 'object'
+                         )
+                         SELECT json_group_array(json_extract(value, '$.attrs.collectionID')) FROM blocks
+                         WHERE json_extract(value, '$.type') = 'collection')
+                    ))
+                  ))
+            )
+            """, baseArguments: [spaceID, spaceID, DocumentPreviewDescriptorIndex.schemaVersion],
+            query: query, searchesBody: searchesBody, sort: sort, after: cursor, limit: limit)
+    }
+
+    func libraryTextTotals() throws -> (words: Int, characters: Int) {
+        try database.read { db in
+            let row = try Row.fetchOne(db, sql: """
+                SELECT COALESCE(SUM(wordCount), 0) AS words, COALESCE(SUM(characterCount), 0) AS characters
+                FROM documents WHERE \(LibraryAccess.spaces()) AND parentDocumentID IS NULL AND templateID IS NULL
+                  AND isTrashed = 0 AND isArchived = 0 AND dailyNoteDate IS NULL AND (? IS NULL OR spaceID = ?)
+                """, arguments: [spaceID, spaceID])
+            let words: Int = row?["words"] ?? 0
+            let characters: Int = row?["characters"] ?? 0
+            return (words, characters)
+        }
     }
 
     // Count of the "All Docs" surface, for library badges and section counts that

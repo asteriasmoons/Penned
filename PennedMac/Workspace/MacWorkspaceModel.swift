@@ -67,9 +67,34 @@ enum MacDocumentSort: String, Codable, CaseIterable, Identifiable {
             }
         }
     }
+
+    var summarySort: DocumentSummarySort {
+        switch self {
+        case .updated: return .updated
+        case .created: return .created
+        case .title: return .title
+        case .opened: return .opened
+        }
+    }
+
+    func sorted(_ records: [DocumentSummary]) -> [DocumentSummary] {
+        records.sorted {
+            switch self {
+            case .updated: return $0.updatedAt == $1.updatedAt ? $0.id < $1.id : $0.updatedAt > $1.updatedAt
+            case .created: return $0.createdAt == $1.createdAt ? $0.id < $1.id : $0.createdAt > $1.createdAt
+            case .title:
+                let comparison = $0.title.localizedStandardCompare($1.title)
+                return comparison == .orderedSame ? $0.id < $1.id : comparison == .orderedAscending
+            case .opened:
+                let left = $0.lastOpenedAt ?? .distantPast, right = $1.lastOpenedAt ?? .distantPast
+                return left == right ? $0.id < $1.id : left > right
+            }
+        }
+    }
 }
 
 @MainActor final class MacBrowserState: ObservableObject {
+    let library = LibraryBrowseStore()
     @Published var query = ""
     @Published var sort = MacDocumentSort.updated
     @Published var showsList = false
@@ -235,6 +260,12 @@ private struct MacWorkspaceArchive: Codable {
         if newTab { try await self.newTab(location) }
         else { try await transition { try self.validate(location); self.record(location); self.apply(location) } }
     }
+    func open(_ summary: DocumentSummary, newTab: Bool = false) async throws {
+        guard isAuthorized else { throw LibraryError.wrongOwner }
+        let document = try environment.documents.requireDocument(id: summary.id)
+        try await open(document, newTab: newTab)
+    }
+
     func open(_ document: DocumentRecord, newTab: Bool = false) async throws {
         guard isAuthorized else { throw LibraryError.wrongOwner }
         try validate(MacWorkspaceLocation(documentID: document.id))

@@ -1814,7 +1814,8 @@ final class TipTapEditorSession: ObservableObject {
                     // Fixed scalar allowlist: no document text, HTML, titles or arbitrary payloads.
                     let fields = ["contactID", "browserTS", "elapsedMS", "owner", "previous", "source", "sourceID", "blockType",
                                   "selected", "reorderable", "accepted", "reason", "count", "depth", "position", "identifier",
-                                  "dx", "userSelect", "blockUserSelect", "effective", "prevented", "holdMS", "phase", "committed", "errorType", "frames"]
+                                  "dx", "userSelect", "blockUserSelect", "effective", "prevented", "holdMS", "phase", "committed", "errorType", "frames",
+                                  "down", "domEnded", "awaitingDOMEnd"]
                     let details = fields.compactMap { field -> String? in
                         guard let value = payload[field], value is String || value is NSNumber else { return nil }
                         return "\(field)=\(value)"

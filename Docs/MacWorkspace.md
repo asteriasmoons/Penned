@@ -2,7 +2,199 @@
 
 Implementation and verification record, October 19, 2026.
 
+## Shared Editor Adapter Corrections - November 27, 2026
+
+The Mood Bar sheet and conversion menu are shared SwiftUI sources, but the Mac
+target excludes the iPhone/iPad `TipTapEditorSession.swift` and compiles its own
+`PennedMac/Editor/MacTipTapEditorSession.swift`. The shared controls called
+`moodBarSetAttr` and `beginExistingEventConversion`, which existed only in the
+iPhone/iPad session. Consequently the Mac target reported missing members.
+The Mood Bar size Picker's `()`/`Hashable`/`String` diagnostics and the conversion
+menu's `ObservedObject`/`Binding<Subject>` diagnostics were secondary inference
+errors around these unresolved calls, not a reason to change the session into
+a SwiftUI binding or remove either control.
+
+The Mac adapter now sends the same existing JavaScript commands with the same
+argument names. Mood Bar updates retain the native loaded/editable-document
+checks and the existing JavaScript attribute validation, undo and snapshot path.
+The size Picker also declares its `Binding<String>` explicitly. No widget schema,
+default, width, color, preview or interaction rule changes.
+
+Existing Event conversion is wired through the complete Mac callback path:
+begin command, `existingEventPickerRequest`, model request, native picker,
+`insertLinkedCalendarEvent`, and the existing JavaScript selection/bookmark
+conversion. Cancellation clears the pending JavaScript conversion. Event identity,
+calendar identity, all-day state, dates and time zone are carried unchanged.
+The event picker and linked-event detail views were moved from the Mac-excluded
+`DocumentEditorView.swift` into a shared source file without redesigning them.
+Mac uses its existing native calendar-event detail sheet through the same type.
+
+Mood Bar settings and the event presentations are limited to the active unlocked
+Mac editor. Their action closures validate the model, document and request
+identity. Switching tabs/documents or locking the editor clears the requests;
+reusing a model for another document also resets them. The new optional callbacks
+default to the prior behavior for existing iPhone/iPad callers.
+
+Source inspection also found adjacent adapter drift against shared code:
+
+- `previewCalculator` was missing even though the shared Calculator settings
+  preview calls it. The Mac adapter now calls the existing calculator engine and
+  rejects a result if its document load generation changed while awaiting it.
+- The exhaustive Mac event switch did not include newer shared cases. Mood Bar
+  and linked-event cases now reach their handlers; Book insertion reuses the
+  existing repository presentation operation. Calculator copy/sound actions reuse
+  the existing cross-platform feedback helper.
+- Week Strip, Countdown and Calculator **customization sheet presentation**
+  remains explicitly iPhone/iPad-only, alongside the previously unsupported Mac
+  block settings. These cases are handled explicitly for enum exhaustiveness;
+  this correction does not claim a complete Mac port of those settings sheets.
+- The Mac clipboard pattern still expected three associated values, while the
+  shared event now supplies `nativeJSON` as a fourth value. The adapter now writes
+  Penned's existing private JSON pasteboard format alongside HTML and plain text,
+  retaining the lossless payload instead of dropping it.
+
+Files changed:
+
+- `PennedMac/Editor/MacTipTapEditorSession.swift`: missing command adapters,
+  matching event/model handling, request resets and clipboard payload parity.
+- `PennedMac/Editor/MacEditorPresentations.swift`: reuse the shared Mood Bar and
+  event sheets, active-editor validation, cancellation and dismissal cleanup.
+- `Vellix/Editor/MoodBarSettings.swift`: explicit String binding and optional
+  edit-validity callback; existing iPhone/iPad calls retain their defaults.
+- `Vellix/Editor/ExistingEventPicker.swift`: shared location for the existing
+  picker/request/detail types, plus an optional insertion-validity callback.
+- `Vellix/Editor/DocumentEditorView.swift`: remove only those moved declarations;
+  its existing iPhone/iPad sheet call sites and editor implementation are unchanged.
+- `Docs/MacWorkspace.md` and `Docs/MoodBarWidget.md`: record this correction and
+  its scope separately from earlier verification results.
+
+Validation is source inspection, command/payload comparison and
+`git diff --check` only. No builds, tests, compiler/typecheck commands, simulators
+or application launches were run. A successful Mac compilation and device/UI
+behavior are not claimed. Existing account/synchronization worktree changes,
+document-opening readiness, editor caching, selection, drag/drop, autosaving and
+the generated editor bundle were not changed.
+
 ## Target and Isolation
+
+### Summary-Based Library Browser Adapter - November 27, 2026
+
+The library scalability overhaul removed `LibraryOverview.all` and changed
+Recents, Starred and Trash to `[DocumentSummary]`. The Mac browser still declared
+`[DocumentRecord]`, filtered the removed full library in memory, and searched each
+record's `plainText`. Its sidebar and two settings pages also retained
+`overview.all` references. Converting summaries back into every full document, or
+restoring `overview.all`, would undo the library's body-free browsing architecture.
+
+The Mac browser now carries summaries through gallery columns, list rows,
+selection, keyboard movement and context menus. All Docs, folders and Collections
+use the existing `LibraryBrowseStore` with 48-row keyset pages and its existing
+near-end prefetch. Each tab owns its browse store alongside its existing browser
+state, so navigation does not throw away the loaded window. Refreshes retain the
+loaded range; sort/query changes reconfigure it. Repository identity and Space
+are included in store configuration so stale data is not reused across scopes.
+`configure` now reports whether it reloaded, allowing Mac to avoid immediately
+fetching the same first page twice while retaining the existing callers' behavior.
+
+Preview cells use the existing `LibraryDocumentCell`, including its synchronous
+cached-PNG lookup, retained-old-PNG path and full-record fallback only for an
+uncached visible cell. The 0.65 preview-height crop, grid spacing, dimensions,
+stable column assignment, click/Command-click/double-click behavior, keyboard
+selection, drag payloads and context-menu actions are retained. PNG cache keys,
+storage, replacement, generation and pruning implementations are not changed.
+
+Summary-based open and menu actions resolve a current full record only when the
+action needs it, then reuse the existing authorized workspace open/transition
+path. Existing full-record callers of `MacDocumentMenu` still work through an
+initializer that projects their metadata into a summary. Restore and permanent
+deletion resolve the actual record at invocation time. The sidebar's Starred
+items use the same summary preview/open path.
+
+The Last Opened option is preserved with a corresponding summary sort. Its SQL
+keyset includes a stable ID tie-breaker and handles both dated and never-opened
+documents, keeping NULL timestamps last. All paginated searching uses the existing
+title/full-text database filter, including content beyond the loaded page.
+Bounded sections use the existing `fullTextMatches` query. Templates retain search
+over their already-loaded preview records, including built-ins that need not be
+ordinary database rows. Tag results retain the existing tag-snapshot path; this
+change does not redesign that repository or claim it is body-free.
+
+Collections receive a paginated repository scope rather than one full-body query
+per library document. It checks owned collections and same-Space collection
+references using existing preview descriptors. A missing/current-version
+descriptor falls back to SQLite JSON traversal of `content` children only,
+matching the existing collection-node analyzer without materializing Swift
+`DocumentRecord` bodies. That fallback can still cost more until the existing
+descriptor backfill finishes; no collection results are deliberately hidden while
+waiting for the index. No database schema or migration is added. The SQL uses
+[SQLite JSON functions](https://www.sqlite.org/json1.html) and a
+[recursive common-table expression](https://www.sqlite.org/lang_with.html)
+for that exceptional fallback; these documentation references are not runtime
+validation of Penned's query.
+
+Folder badges now combine existing child-folder counts with
+`overview.documentCountsByFolder`, instead of scanning full records. Document
+count labels use `overview.documentCount`. Word/character statistics come from a
+single scoped aggregate over stored numeric metadata, off the main actor, using
+the same top-level/non-template/non-daily/non-trashed/non-archived scope as All
+Docs. The stats task captures its own repository scope and discards canceled
+results rather than reading complete document bodies.
+
+The wider shared-to-Mac audit also found two iPhone/iPad-only cache callbacks being
+assigned unconditionally in `AppEnvironment`: `ownsEditorPresentation` and
+`openNestedPage`. Those assignments now compile only for iOS. Mac keeps its
+existing active-editor and `nestedPageToOpen` workspace navigation; no fake cache
+members or alternate Mac navigation path were introduced. The shared
+`clearEditorPresentationRequests` call remains intact.
+
+Files changed for this correction:
+
+| File | Purpose |
+| --- | --- |
+| `PennedMac/Browser/MacDocumentBrowser.swift` | Summary browsing, paginated scopes, shared preview cells, deferred record resolution and preserved search/actions. |
+| `PennedMac/Workspace/MacWorkspaceModel.swift` | Summary sort/open adapters and a per-tab browse store; existing full-record navigation remains unchanged. |
+| `PennedMac/Workspace/MacNavigationSidebar.swift` | Summary-based Starred previews/actions and metadata-based folder counts. |
+| `PennedMac/Settings/MacSettingsPanes.swift` | Summary document count and background metadata aggregates for words/characters. |
+| `PennedMac/Settings/MacSettingsView.swift` | Replace the removed full-library count with the existing aggregate count. |
+| `Vellix/Documents/DocumentRecords.swift` | Add the Last Opened summary sort case. |
+| `Vellix/Documents/DocumentRepositories.swift` | Last Opened keysets, paginated collection summaries and scoped numeric totals. |
+| `Vellix/Documents/LibraryBrowseStore.swift` | Collection scope, Last Opened signature and repository/Space-aware reconfiguration. |
+| `Vellix/Documents/FolderHierarchy.swift` | Folder-count overload using the existing summary count map. |
+| `Vellix/App/AppEnvironment.swift` | Limit the two mobile-only cache callback assignments to their actual platform. |
+| `Docs/MacWorkspace.md` | Record the root cause, complete migration scope and verification boundary. |
+
+Source inspection found no remaining executable `overview.all` references in the
+Mac production sources. Summary-to-preview/menu/open call sites and all summary
+sort switches were inspected; `git diff --check` passed. No builds, tests,
+compiler/typecheck commands, SQL execution checks, simulators or application
+launches were run. Successful compilation, pagination, query results, performance
+and physical-device appearance are therefore not claimed as verified. Existing
+account/sync worktree changes, persistence formats, editor opening readiness,
+timeouts, document contents and editor gestures were left unchanged.
+
+### Shared Presentation Cleanup Adapter - November 27, 2026
+
+`AppEnvironment.selectedDocumentID.didSet` calls the previous cached model's
+`clearEditorPresentationRequests()`. That method existed on the iPhone/iPad model
+but not the separate Mac model, causing the missing-member error reported at
+`AppEnvironment.swift:160`. Removing or platform-guarding that call would bypass
+the intended stale-sheet cleanup, so the shared environment is unchanged.
+
+`PennedMac/Editor/MacTipTapEditorSession.swift` now implements the same cleanup
+contract for the request properties present on the Mac model. It clears pending
+block settings, properties, attachment sheets, collection/template presentations,
+page actions, task sheets and event presentations. Before clearing requests that
+hold editor-side state, it uses the existing cancellation operations for block
+conversion, event selection, block actions, pending card insertion, placeholder
+conversion and table settings. The session receives the missing
+`cancelBlockConversion` adapter for the existing shared JavaScript command.
+Repeated cleanup does not reassign already-nil model request properties.
+
+Only the Mac adapter and this documentation changed for this follow-up. Document
+selection, opening readiness, timeouts, caching, navigation, content, autosave and
+the iPhone/iPad implementation are unchanged. `git diff --check` passed; no builds,
+tests, compiler/typecheck commands or app launches were run, so successful
+compilation and runtime dismissal still require confirmation.
 
 The existing `PennedMac` target is a native SwiftUI/AppKit application, not Catalyst. Its bundle identifier remains `im.lystaria.PennedMac`, with a macOS 26.5 deployment target. Its own entry point, window state, tabs, sidebar, browser, editor container, inspectors and Settings are in `PennedMac/`.
 

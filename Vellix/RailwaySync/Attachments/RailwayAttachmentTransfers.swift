@@ -49,6 +49,25 @@ nonisolated final class RailwayTransferStore:@unchecked Sendable{
             return true
         }
     }
+    func mayReplaceCachedAsset(_ path:String)throws->Bool{
+        // The file store is shared by local account libraries. A canonical
+        // download must never replace another owner's bytes or an unsent edit.
+        try database.scoped(to:"*").read{db in
+            guard try LibraryAccess.current(in:db)=="*",
+                  try String.fetchOne(db,sql:"SELECT deviceID FROM railwayLocalBinding WHERE libraryID=?",arguments:[libraryID])==deviceID,
+                  try Int.fetchOne(db,sql:"SELECT (SELECT count(*) FROM railwayNativeRowOutbox WHERE libraryID=?)+(SELECT count(*) FROM railwayOutbox WHERE libraryID=?)+(SELECT count(*) FROM railwayDeferredApply WHERE libraryID=?)",arguments:[libraryID,libraryID,libraryID])==0,
+                  try RailwayNativeRecordMapping.mirroredAssetPaths(in:db,libraryID:libraryID,deviceID:deviceID).contains(path) else{return false}
+            for table in ["attachments","documents","documentSnapshots","templates","documentStyles"]{
+                guard let owner=RailwayNativeRecordMapping.ownerExpression(table,alias:"t") else{return false}
+                let others=try Row.fetchCursor(db,sql:"SELECT t.* FROM \(RailwayGRDBConversion.quoted(table)) t WHERE (\(owner))<>?",arguments:[libraryID])
+                while let row=try others.next(){
+                    let value=try RailwayNativeRecordMapping.convert(SyncRow(table:table,row:row),deleted:false,changedAt:"1970-01-01T00:00:00.000Z")
+                    if RailwayNativeRecordMapping.assetPaths(value).contains(path){return false}
+                }
+            }
+            return true
+        }
+    }
     func complete(_ id:String)throws{try database.writeMetadata{db in try db.execute(sql:"UPDATE railwayTransfer SET status='completed' WHERE libraryID=? AND deviceID=? AND transferID=?",arguments:[libraryID,deviceID,id])}}
     func pin(_ path:String)throws{try database.writeMetadata{db in try db.execute(sql:"INSERT OR IGNORE INTO railwayPinnedAsset VALUES(?,?)",arguments:[libraryID,path])}}
     func unpin(_ path:String)throws{try database.writeMetadata{db in try db.execute(sql:"DELETE FROM railwayPinnedAsset WHERE libraryID=? AND path=?",arguments:[libraryID,path])}}
@@ -99,15 +118,25 @@ actor RailwayAttachmentTransfers {
         guard !active else{return};active=true;defer{active=false}
         let binding=try await account.binding()
         guard binding.libraryID==store.libraryID,binding.deviceID==store.deviceID else{throw RailwayError.accountMismatch}
+        var firstFailure:Error?
         for job in try store.pending(){
             try Task.checkCancellation()
             guard network.assetAllowed(preferences,upload:job.direction=="upload",large:job.byteCount>=5*1024*1024),try store.prerequisitesReady(job) else{continue}
             try FileManager.default.createDirectory(at:stagingDirectory,withIntermediateDirectories:true)
-            if job.direction=="download"{try await download(job)}else{try await upload(job)}
-            try Task.checkCancellation()
-            let current=try await account.binding();guard current.deviceID==binding.deviceID else{throw RailwayError.signedOut}
-            try store.complete(job.id)
+            do{
+                if job.direction=="download"{try await download(job)}else{try await upload(job)}
+                try Task.checkCancellation()
+                let current=try await account.binding();guard current.deviceID==binding.deviceID,current.libraryID==binding.libraryID else{throw RailwayError.signedOut}
+                try store.complete(job.id)
+            }catch is CancellationError{throw CancellationError()}
+            catch RailwayError.accountMismatch{throw RailwayError.accountMismatch}
+            catch RailwayError.signedOut{throw RailwayError.signedOut}
+            catch{
+                if firstFailure==nil{firstFailure=error}
+                PennedMigrationDiagnostics.shared.record("attachment_retry_pending",fields:["errors":PennedMigrationDiagnostics.errorChain(error)])
+            }
         }
+        if let firstFailure{throw firstFailure}
     }
     private func download(_ job:RailwayTransferJob)async throws{
         let destination=try fileURL(job.path)
@@ -115,14 +144,24 @@ actor RailwayAttachmentTransfers {
         defer{try? FileManager.default.removeItem(at:stage)}
         // Always establish a server transfer receipt, even if bytes are already cached.
         let q=[URLQueryItem(name:"transferID",value:job.id),.init(name:"path",value:job.path),.init(name:"sha256",value:job.expectedSHA)]
-        let token=try await account.token()
-        let response=try await transport.download(["internal","sync","assets","content"],query:q,token:token,staging:stage)
+        let original=try await account.binding()
+        let response=try await RailwayMigrationCommitPolicy.retryStage{
+            let current=try await account.binding()
+            guard current.libraryID==original.libraryID,current.deviceID==original.deviceID else{throw RailwayError.accountMismatch}
+            do{return try await transport.download(["internal","sync","assets","content"],query:q,token:account.token(),staging:stage)}
+            catch RailwayError.http(401,_,_){return try await transport.download(["internal","sync","assets","content"],query:q,token:account.token(forceRefresh:true),staging:stage)}
+        }
+        let current=try await account.binding()
+        guard current.libraryID==original.libraryID,current.deviceID==original.deviceID else{throw RailwayError.accountMismatch}
         guard response.headers["penned-sha256"]==job.expectedSHA else{throw RailwayError.corruptFile}
         try RailwayFileIntegrity.verify(stage,sha256:job.expectedSHA,bytes:job.byteCount)
-        if FileManager.default.fileExists(atPath:destination.path){
-            // Immutable path collision: never overwrite locally retained bytes.
-            try RailwayFileIntegrity.verify(destination,sha256:job.expectedSHA,bytes:job.byteCount)
-        }else{
+        if FileManager.default.fileExists(atPath:destination.path),
+           (try? RailwayFileIntegrity.verify(destination,sha256:job.expectedSHA,bytes:job.byteCount))==nil{
+            guard try store.mayReplaceCachedAsset(job.path) else{throw RailwayError.corruptFile}
+            let storage=try store.database.railwayCaptureStorage()
+            let recovery=storage.staging.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Recovery",isDirectory:true).appendingPathComponent(store.libraryID,isDirectory:true).appendingPathComponent("AttachmentCollisions",isDirectory:true)
+            try RailwayAttachmentCache.installVerified(stage:stage,destination:destination,sha256:job.expectedSHA,bytes:job.byteCount,recovery:recovery)
+        }else if !FileManager.default.fileExists(atPath:destination.path){
             try FileManager.default.createDirectory(at:destination.deletingLastPathComponent(),withIntermediateDirectories:true)
             try FileManager.default.moveItem(at:stage,to:destination)
         }
@@ -140,5 +179,22 @@ actor RailwayAttachmentTransfers {
         let body=try JSONDecoder().decode(RailwayEnvelope<RailwayJSON>.self,from:result.data)
         guard body.data["id"]?.string==attachment else{throw RailwayError.invalidResponse}
         // Superseded files stay on-device; server has archived the bytes before issuing the terminal receipt.
+    }
+}
+
+// Replace only a verified canonical cache file, after retaining the exact old
+// bytes outside the live attachment store. Called after owner/outbox checks.
+nonisolated enum RailwayAttachmentCache {
+    static func installVerified(stage:URL,destination:URL,sha256:String,bytes:Int64,recovery:URL)throws{
+        try RailwayFileIntegrity.verify(stage,sha256:sha256,bytes:bytes)
+        let fm=FileManager.default
+        let old=try RailwayFileIntegrity.digest(destination)
+        try fm.createDirectory(at:recovery,withIntermediateDirectories:true)
+        let key=SyncRow.digest(Data(destination.lastPathComponent.utf8))+"-"+old.sha256
+        let backup=recovery.appendingPathComponent(key)
+        if !fm.fileExists(atPath:backup.path){try fm.copyItem(at:destination,to:backup)}
+        try RailwayFileIntegrity.verify(backup,sha256:old.sha256,bytes:old.bytes)
+        _ = try fm.replaceItemAt(destination,withItemAt:stage)
+        try RailwayFileIntegrity.verify(destination,sha256:sha256,bytes:bytes)
     }
 }

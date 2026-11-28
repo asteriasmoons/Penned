@@ -20,6 +20,7 @@ nonisolated struct LibrarySyncConflict: Identifiable, Sendable {
 
 nonisolated enum LibrarySyncError: LocalizedError {
     case invalidRecord(String), assetMissing(String), zoneRemoved
+    case cloudRetired, cloudVerificationUnavailable
     case paused(String)
     case requiresResolution(recordName: String, message: String)
     var errorDescription: String? {
@@ -27,6 +28,8 @@ nonisolated enum LibrarySyncError: LocalizedError {
         case .invalidRecord(let reason): return "Sync paused to protect your library: \(reason)"
         case .assetMissing(let path): return "A required attachment is unavailable: \(path). Your changes remain queued."
         case .zoneRemoved: return "This library's CloudKit zone was removed. Local content is safe. Sync is paused; restore the cloud library before resuming."
+        case .cloudRetired: return "This account has upgraded to Penned Cloud Sync. Local content is preserved."
+        case .cloudVerificationUnavailable: return "Cloud sync is waiting for account verification. Local edits remain saved."
         case .paused(let reason): return reason
         case .requiresResolution(_, let message): return message
         }
@@ -48,6 +51,7 @@ nonisolated final class LibrarySyncStore: @unchecked Sendable {
     func requireBinding(in db: Database) throws {
         guard let library = try LibraryRecord.fetchOne(db, key: libraryID), library.ownerKey == ownerKey,
               library.id == LibraryRecord.accountID(ownerKey: ownerKey) else { throw LibraryError.wrongOwner }
+        guard try !PennedCloudRollout.isRetired(in:db,libraryID:libraryID) else{throw LibrarySyncError.cloudRetired}
         guard library.syncEnabled else { throw LibraryError.syncDisabled }
         guard library.cloudAccountID == cloudAccountID else { throw LibraryError.cloudIdentityChanged }
     }
@@ -58,6 +62,7 @@ nonisolated final class LibrarySyncStore: @unchecked Sendable {
         try database.write { db in
             guard var library = try LibraryRecord.fetchOne(db, key: libraryID), library.ownerKey == ownerKey,
                   library.id == LibraryRecord.accountID(ownerKey: ownerKey) else { throw LibraryError.wrongOwner }
+            guard try !PennedCloudRollout.isRetired(in:db,libraryID:libraryID) else{throw LibrarySyncError.cloudRetired}
             if let bound = library.cloudAccountID, bound != cloudAccountID { throw LibraryError.cloudIdentityChanged }
             library.cloudAccountID = cloudAccountID; library.syncEnabled = true
             try library.update(db)

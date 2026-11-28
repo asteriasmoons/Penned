@@ -743,6 +743,49 @@ final class TipTapEditorSession: ObservableObject {
         send(TipTapEditorCommand("tabsResetNavigation"))
     }
 
+    func moodBarSetAttr(blockID: String, key: String, value: Any) {
+        guard isReady, !isLoadingDocument, editingEnabled, loadedDocumentID != nil,
+              renderedDocumentID == loadedDocumentID else { return }
+        send(TipTapEditorCommand("moodBarSetAttr", args: ["blockID": blockID, "key": key, "value": value]))
+    }
+
+    func beginExistingEventConversion(blockSelection: Bool) {
+        guard isReady, !isLoadingDocument, editingEnabled, loadedDocumentID != nil,
+              renderedDocumentID == loadedDocumentID else { return }
+        send(TipTapEditorCommand("beginExistingEventConversion", args: ["blockSelection": blockSelection]))
+    }
+
+    func cancelExistingEventPicker() {
+        send(TipTapEditorCommand("cancelExistingEventPicker"))
+    }
+
+    func cancelBlockConversion() {
+        send(TipTapEditorCommand("cancelBlockConversion"))
+    }
+
+    func insertLinkedCalendarEvent(_ event: CalendarEvent) {
+        guard isReady, !isLoadingDocument, editingEnabled, loadedDocumentID != nil,
+              renderedDocumentID == loadedDocumentID,
+              let identityData = try? JSONEncoder().encode(event.identity),
+              let identity = try? JSONSerialization.jsonObject(with: identityData) as? [String: Any] else { return }
+        send(TipTapEditorCommand("insertLinkedCalendarEvent", args: [
+            "eventID": event.identity.key, "eventIdentity": identity,
+            "title": event.title, "calendarTitle": event.calendarTitle,
+            "start": ISO8601DateFormatter().string(from: event.start),
+            "end": ISO8601DateFormatter().string(from: event.end),
+            "isAllDay": event.isAllDay, "timeZoneID": event.timeZoneID ?? TimeZone.current.identifier,
+        ]))
+    }
+
+    func previewCalculator(state: CalculatorState, key: String) async throws -> CalculatorState {
+        guard isReady, !isLoadingDocument, loadedDocumentID != nil, let webView else { throw CancellationError() }
+        let generation = loadGeneration
+        let result = try await webView.callAsyncJavaScript("return window.PennedCalculator.press(state, key);",
+            arguments: ["state": state.payload, "key": key], in: nil, contentWorld: .page)
+        guard generation == loadGeneration, let values = result as? [String: Any] else { throw CancellationError() }
+        return CalculatorState(values)
+    }
+
     func convertSelectedText(to target: String, token: String) {
         guard isReady, !isLoadingDocument, editingEnabled, selectionMode == "off",
               !isConvertingSelectedText, textConversionState.token == token,
@@ -1071,8 +1114,23 @@ final class TipTapEditorSession: ObservableObject {
         case .requestBlockquoteColorPicker, .requestCalloutColorPicker:
             onEvent?(event)
 
-        case .requestTemplates, .attachmentClipboard, .requestAttachment, .requestAttachmentActions, .importAttachments, .requestCollection, .requestTemplateComponent, .requestInlinePropertyEditor, .requestPropertyURL, .requestNestedPage, .requestPageCard, .requestOpenPage, .requestPageActions, .requestBlockDeletion, .requestPlaceholderConversion:
+        case .requestTemplates, .attachmentClipboard, .requestAttachment, .requestAttachmentActions, .importAttachments, .requestCollection, .requestTemplateComponent, .requestInlinePropertyEditor, .requestPropertyURL, .requestNestedPage, .requestPageCard, .requestPageBook, .requestOpenPage, .requestPageActions, .requestBlockDeletion, .requestPlaceholderConversion:
             onEvent?(event)
+
+        case .requestMoodBarSettings, .requestExistingEventPicker, .openLinkedCalendarEvent:
+            guard isReady, !isLoadingDocument, editingEnabled, loadedDocumentID != nil,
+                  renderedDocumentID == loadedDocumentID else { return }
+            onEvent?(event)
+
+        case .calculatorAction(_, let action, let settings, let value):
+            guard isReady, !isLoadingDocument, editingEnabled, loadedDocumentID != nil,
+                  selectionMode == "off" else { return }
+            if action == "copy", let value, CalculatorState.isNumber(value) { CalculatorButtonFeedback.copy(CalculatorState(["result": value])) }
+            if settings.soundEnabled {
+                do { try CalculatorButtonFeedback.shared.play(CalculatorSound(rawValue: settings.sound) ?? .soft, volume: settings.volume) }
+                catch { logger.error("[Penned Calculator] button sound unavailable: \((error as NSError).domain, privacy: .public) code=\((error as NSError).code)") }
+            }
+            CalculatorButtonFeedback.haptic(enabled: settings.hapticsEnabled)
 
         case .requestCodeBlockEditor:
             onEvent?(event)
@@ -1081,7 +1139,8 @@ final class TipTapEditorSession: ObservableObject {
             guard isReady, !isLoadingDocument, editingEnabled, loadedDocumentID != nil else { return }
             onEvent?(event)
 
-        case .requestListGridSettings, .requestTabsSettings, .requestMinimalFieldsSettings, .requestInformationCardSettings:
+        case .requestListGridSettings, .requestTabsSettings, .requestMinimalFieldsSettings, .requestInformationCardSettings,
+             .requestWeekStripSettings, .requestCountdownSettings, .requestCalculatorSettings:
             break // These block settings sheets are currently iOS-only.
 
         case .tableDocumentSnapshot, .taskDocumentSnapshot:
@@ -1420,6 +1479,9 @@ final class DocumentEditorModel: ObservableObject {
     @Published var iconCalloutSettingsRequest: IconCalloutSettingsRequest?
     @Published var washiTapeRequest: WashiTapeRequest?
     @Published var headingLabelSettingsRequest: HeadingLabelRequest?
+    @Published var moodBarSettingsRequest: MoodBarSettingsRequest?
+    @Published var existingEventPickerRequest: ExistingEventPickerRequest?
+    @Published var linkedCalendarEventRequest: LinkedCalendarEventRequest?
     @Published var calloutColorRequest: CalloutColorRequest?
     @Published var templateComponentRequest: TemplateComponentRequest?
     @Published var attachmentEditorRequest: AttachmentEditorRequest?
@@ -1595,6 +1657,9 @@ final class DocumentEditorModel: ObservableObject {
         taskContext = nil
         taskEditorRequest = nil
         taskHistoryRequest = nil
+        moodBarSettingsRequest = nil
+        existingEventPickerRequest = nil
+        linkedCalendarEventRequest = nil
         attachmentEditorRequest = nil
         attachmentActionRequest = nil
         templateComponentRequest = nil
@@ -1859,14 +1924,17 @@ final class DocumentEditorModel: ObservableObject {
         case .requestTemplates(let token):
             guard session.isReady, !session.isLoadingDocument, session.editingEnabled, !documentID.isEmpty else { return }
             templateInsertionRequest = TemplateInsertionRequest(documentID: documentID, token: token)
-        case .attachmentClipboard(let token, let html, let text):
+        case .attachmentClipboard(let token, let html, let text, let nativeJSON):
             #if canImport(UIKit)
-            UIPasteboard.general.items = [["public.html": Data(html.utf8), "public.utf8-plain-text": text]]
+            UIPasteboard.general.items = [["im.lystaria.penned.blocks+json": Data(nativeJSON.utf8), "public.html": Data(html.utf8), "public.utf8-plain-text": text]]
             let success = true
             #elseif canImport(AppKit)
             NSPasteboard.general.clearContents()
-            let success = NSPasteboard.general.setString(html, forType: .html)
-            if success { NSPasteboard.general.setString(text, forType: .string) }
+            let nativeWritten = NSPasteboard.general.setData(Data(nativeJSON.utf8),
+                forType: NSPasteboard.PasteboardType("im.lystaria.penned.blocks+json"))
+            let htmlWritten = NSPasteboard.general.setString(html, forType: .html)
+            if htmlWritten { NSPasteboard.general.setString(text, forType: .string) }
+            let success = nativeWritten && htmlWritten
             #else
             let success = false
             #endif
@@ -1949,6 +2017,17 @@ final class DocumentEditorModel: ObservableObject {
             gridCardSettingsRequest = request
         case .requestIconCalloutSettings(let request):
             iconCalloutSettingsRequest = request
+        case .requestMoodBarSettings(let request):
+            guard moodBarSettingsRequest == nil, session.editingEnabled, session.selectionMode == "off",
+                  session.renderedDocumentID == documentID else { return }
+            moodBarSettingsRequest = request
+        case .requestExistingEventPicker:
+            guard existingEventPickerRequest == nil, session.editingEnabled,
+                  session.renderedDocumentID == documentID else { return }
+            existingEventPickerRequest = ExistingEventPickerRequest()
+        case .openLinkedCalendarEvent(let eventID, let identity, let start):
+            guard linkedCalendarEventRequest == nil, session.renderedDocumentID == documentID else { return }
+            linkedCalendarEventRequest = LinkedCalendarEventRequest(eventID: eventID, identity: identity, start: start)
         case .requestWashiTapeSettings(let request):
             guard session.editingEnabled, session.selectionMode == "off" else { return }
             washiTapeRequest = request
@@ -1973,6 +2052,18 @@ final class DocumentEditorModel: ObservableObject {
             guard !blockID.isEmpty, cardEditorRequest == nil, document != nil else { return }
             pendingCardBlockID = blockID
             cardEditorRequest = PageCardEditorRequest(blockID: blockID, document: DocumentRecord(title: "Untitled"))
+        case .requestPageBook(let blockID):
+            guard !blockID.isEmpty else { return }
+            let child = createChild()
+            if let child {
+                pageReferenceIDs.insert(child.id)
+                do {
+                    let pages = try documentRepository.setNestedPagePresentation(parentID: documentID,
+                        documentIDs: [child.id], presentation: .book)
+                    for page in pages { onDocumentSaved?(page) }
+                } catch { errorMessage = error.localizedDescription }
+            }
+            session.resolvePageReference(blockID: blockID, documentID: child?.id)
         case .requestOpenPage(let documentID):
             if let taskID = DocumentTaskPages.taskID(for: documentID) {
                 do {
@@ -2063,6 +2154,43 @@ final class DocumentEditorModel: ObservableObject {
             session.resolvePageReference(blockID: pendingCardBlockID, documentID: nil)
         }
         pendingCardBlockID = nil
+    }
+
+    func clearEditorPresentationRequests() {
+        session.cancelBlockConversion()
+        func clear<Value>(_ keyPath: ReferenceWritableKeyPath<DocumentEditorModel, Value?>) {
+            if self[keyPath: keyPath] != nil { self[keyPath: keyPath] = nil }
+        }
+        if session.tagRequest != nil { session.tagRequest = nil }
+        clear(\.gridCardSettingsRequest)
+        clear(\.iconCalloutSettingsRequest)
+        clear(\.washiTapeRequest)
+        clear(\.headingLabelSettingsRequest)
+        clear(\.moodBarSettingsRequest)
+        if existingEventPickerRequest != nil { session.cancelExistingEventPicker() }
+        clear(\.existingEventPickerRequest)
+        clear(\.linkedCalendarEventRequest)
+        clear(\.calloutColorRequest)
+        clear(\.blockquoteColorRequest)
+        clear(\.propertyEditorRequest)
+        clear(\.templateComponentRequest)
+        clear(\.templateInsertionRequest)
+        clear(\.attachmentEditorRequest)
+        clear(\.attachmentActionRequest)
+        clear(\.codeBlockEditorRequest)
+        clear(\.collectionEditorRequest)
+        clear(\.propertyURLRequest)
+        clear(\.nestedPageActionTarget)
+        if let request = blockDeletionRequest { session.dismissBlockActions(requestToken: request.token) }
+        clear(\.blockDeletionRequest)
+        if cardEditorRequest != nil { cancelCardInsertion() }
+        clear(\.cardEditorRequest)
+        if placeholderConversionToken != nil { session.cancelPlaceholderConversion() }
+        clear(\.placeholderConversionToken)
+        if tableEditorRequest != nil { session.tableAction("close") }
+        clear(\.tableEditorRequest)
+        clear(\.taskEditorRequest)
+        clear(\.taskHistoryRequest)
     }
 
     func savePageCard(request: PageCardEditorRequest, style: PageCardStyle, imageData: Data?, spineImageData: Data? = nil) async throws {

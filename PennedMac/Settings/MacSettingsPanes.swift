@@ -78,18 +78,25 @@ struct MacLibrarySettings: View {
 
 struct MacStatsSettings: View {
     @EnvironmentObject private var environment: AppEnvironment
+    @State private var textTotals: (words: Int, characters: Int)?
     var body: some View {
         MacSettingsScroll {
             MacSettingsCard {
                 MacSettingsRow(label: "Space", value: environment.activeSpace?.title ?? "None")
-                MacSettingsRow(label: "Documents", value: environment.overview.all.count.formatted())
-                MacSettingsRow(label: "Words", value: environment.overview.all.reduce(0) { $0 + $1.wordCount }.formatted())
-                MacSettingsRow(label: "Characters", value: environment.overview.all.reduce(0) { $0 + $1.characterCount }.formatted())
+                MacSettingsRow(label: "Documents", value: environment.overview.documentCount.formatted())
+                MacSettingsRow(label: "Words", value: textTotals.map { $0.words.formatted() } ?? "-")
+                MacSettingsRow(label: "Characters", value: textTotals.map { $0.characters.formatted() } ?? "-")
                 MacSettingsRow(label: "Folders", value: environment.overview.folders.count.formatted())
                 MacSettingsRow(label: "Templates", value: environment.overview.templates.count.formatted())
                 MacSettingsRow(label: "Starred", value: environment.overview.favorites.count.formatted())
                 MacSettingsRow(label: "Trash", value: environment.overview.trashed.count.formatted())
             }
+        }.task(id: environment.libraryGeneration) {
+            let repository = DocumentRepository(database: environment.database)
+            repository.spaceID = environment.documents.spaceID
+            let totals = await Task.detached(priority: .utility) { try? repository.libraryTextTotals() }.value
+            guard !Task.isCancelled else { return }
+            textTotals = totals
         }
     }
 }

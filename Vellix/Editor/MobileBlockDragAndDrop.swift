@@ -165,18 +165,22 @@ enum MobileBlockDragAndDrop {
     }
   }
   function endContact(event) {
-    if (!interaction?.down || ![...event.changedTouches].some(item => item.identifier === interaction.identifier)) return;
+    if (!interaction || (!interaction.down && !interaction.nativeEndedBeforeDOM) ||
+        ![...event.changedTouches].some(item => item.identifier === interaction.identifier)) return;
     // A native .began deliberately cancels DOM delivery; UIKit now tracks the finger.
     if (interaction.owner === 'reorder' || contact?.nativeRecognized ||
         (contact && interaction.owner === 'pending' && (event.type === 'touchcancel' || performance.now() - interaction.started >= HOLD_MS - 200))) {
       interaction.domEnded = true;
       log('dom-contact-cancel-delivered', { reason: 'native-reorder-retains-ownership' }); return;
     }
+    const nativeEnded = interaction.nativeEndedBeforeDOM;
+    interaction.nativeEndedBeforeDOM = false;
+    interaction.domEnded = true;
     interaction.down = false;
     releaseSuppression();
     const elapsed = performance.now() - interaction.started;
     if (event.type === 'touchcancel') transition('cancelled', 'dom-touch-cancelled');
-    else if (interaction.owner === 'pending') {
+    else if (interaction.owner === 'pending' || (nativeEnded && interaction.owner === 'cancelled')) {
       transition(elapsed < 320 ? 'tap' : 'cancelled', elapsed < 320 ? 'short-tap' : 'unrecognized-hold-released');
       if (elapsed < 320) lastTap = { time: performance.now(), x: interaction.x, y: interaction.y };
       // A released hold is not a completed drag: do not suppress ordinary clicks.
@@ -245,8 +249,9 @@ enum MobileBlockDragAndDrop {
       releasedNativeTokens.add(args.token);
       if (releasedNativeTokens.size > 128) releasedNativeTokens.delete(releasedNativeTokens.values().next().value);
     }
-    if (args.token && interaction?.nativeToken && interaction.nativeToken !== args.token) {
-      log('stale-hold-release-discarded', { token: args.token, contactID: args.contactID || '-' }); return false;
+    if (args.token && interaction && (interaction.nativeToken !== args.token ||
+        (args.contactID && args.contactID !== '-' && args.contactID !== interaction.id))) {
+      log('stale-hold-release-discarded', { token: args.token, contactID: args.contactID || '-', reason: 'contact-mismatch' }); return false;
     }
     if (contact && contact.token === args.token && !contact.nativeRecognized) {
       clearHoldSuppression(contact); contact = null;
@@ -257,11 +262,17 @@ enum MobileBlockDragAndDrop {
     if (interaction && interaction.nativeToken === args.token && interaction.owner === 'pending') {
       releaseSuppression();
       const motionOrTap = ['movement-before-hold', 'selection-committed', 'released-before-hold'].includes(args.reason);
-      if (interaction.domEnded || interaction.awaitingDOM || !motionOrTap) {
+      const nativeEnded = args.reason === 'released-before-hold';
+      if (nativeEnded || interaction.domEnded || interaction.awaitingDOM || !motionOrTap) {
+        // A late DOM end may still classify this contact as a tap, but a
+        // physically released finger must not retain pending hold ownership.
+        interaction.nativeEndedBeforeDOM = nativeEnded && !interaction.domEnded;
         transition('cancelled', args.reason || 'native-hold-abandoned'); interaction.down = false;
+        log('pending-contact-ended', { source: 'native', reason: args.reason,
+          down: false, domEnded: !!interaction.domEnded, awaitingDOMEnd: interaction.nativeEndedBeforeDOM });
       }
     }
-    log('native-hold-released', { token: args.token, reason: args.reason });
+    log('native-hold-released', { token: args.token, reason: args.reason, down: !!interaction?.down, domEnded: !!interaction?.domEnded });
     return true;
   }
   function cancelContact(args = {}) {
@@ -752,6 +763,11 @@ enum MobileBlockDragAndDrop {
     get handlingContact() { return !!contact || !!active; },
     get ownsReorder() { return !!active || !!liftingContact || contact?.owner === 'reorder'; },
     get reservesHold() { return !!active || !!liftingContact || contact?.owner === 'pending' || contact?.owner === 'reorder'; },
+    finishTextTap(event) {
+      if (event.type !== 'touchend') return false;
+      endContact(event);
+      return !active && !pending && !liftingContact && !interaction?.down;
+    },
     allowBlockHold,
     diagnostic: log,
     cancelForLifecycle(reason) {

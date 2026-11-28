@@ -205,6 +205,7 @@ actor RailwayNativeRecordSender {
             let manifest=try batch.package.manifest()
             var receipt=try await destination.status(id:batch.id)
             if receipt?.verified != true{
+                do{
                 try await destination.begin(id:batch.id,libraryID:binding.libraryID,manifest:manifest)
                 for start in stride(from:0,to:batch.package.rows.count,by:50){
                     try await destination.stageRows(id:batch.id,rows:Array(batch.package.rows[start..<min(start+50,batch.package.rows.count)]))
@@ -213,6 +214,21 @@ actor RailwayNativeRecordSender {
                     try await destination.stageAsset(id:batch.id,asset:asset,from:capture.stagedFile(batchID:batch.id,path:asset.path))
                 }
                 receipt=try await destination.verifyAndCommit(id:batch.id,expected:manifest)
+                }catch RailwayError.http(let status,let code,_) where
+                    !batch.package.rows.isEmpty && batch.package.rows.allSatisfy({$0.baseRevision != nil}) &&
+                    (status==422 || (status==409 && ["migration_daily_note_collision","migration_graph_cycle","migration_invalid_relationship","migration_invalid_default_space","migration_no_active_space","migration_asset_path_collision","task_scope_mismatch","task_reference_mismatch","migration_scope_mismatch","sync_record_constraint_conflict"].contains(code ?? ""))){
+                    // Recheck the same scoped receipt before releasing an
+                    // adoption batch. Ambiguous network errors never arrive here.
+                    let actual=try await destination.status(id:batch.id)
+                    if actual?.verified==true{receipt=actual}
+                    else{
+                        let current=try await account.binding()
+                        guard current.libraryID==binding.libraryID,current.deviceID==binding.deviceID else{throw RailwayError.accountMismatch}
+                        try journal.retainRejectedAdoption(batch)
+                        PennedMigrationDiagnostics.shared.record("secondary_adoption_conflict_retained",fields:["status":status,"rows":batch.package.rows.count])
+                        continue
+                    }
+                }
             }
             guard let receipt,receipt.migrationID==batch.id,receipt.libraryID==binding.libraryID,receipt.verified else{throw RailwayError.migrationNotVerified}
             try RailwayMigrationGate.validate(expected:manifest,verified:receipt.manifest,pending:receipt.pending)

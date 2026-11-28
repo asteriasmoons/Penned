@@ -309,6 +309,7 @@ final class AppEnvironment: ObservableObject {
             }
         )
         editorCache.documentPreviews = documentPreviews
+        #if os(iOS)
         editorCache.ownsEditorPresentation = { [weak self] id in
             guard let self else { return false }
             return self.pendingDocumentID == nil && self.ownsEditorPresentation(documentID: id)
@@ -319,6 +320,7 @@ final class AppEnvironment: ObservableObject {
             self.refresh()
             self.select(child)
         }
+        #endif
         documentPreviews.cardFallbackRenderer = { [weak self] document, scheme, hidesPageSurfaces in
             guard let self else { return nil }
             let renderer = ImageRenderer(content: ImmediateDocumentPreview(document: document, showsPageSurfaces: !hidesPageSurfaces,

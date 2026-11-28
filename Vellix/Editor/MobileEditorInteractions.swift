@@ -133,15 +133,27 @@ enum MobileEditorInteractions {
     return { hit, position };
   }
 
+  const caretControls = "button, a, input, textarea, select, audio, video, iframe, [role='button'], [role='checkbox'], [contenteditable='false'], [inert], [hidden]";
+  const gridGapControls = "button, a, input, textarea, select, audio, video, iframe, [role='button'], [role='checkbox'], [contenteditable='false'], [inert], [hidden], .penned-grid-card-header";
+  const gridCardSurface = ".penned-grid-card, [data-type='penned-grid-card']";
   let caretContact = null, completedCaretContact = null, caretTapSequence = 0;
   const caretListeners = new AbortController();
   const trackCaretContact = (type, handler) => window.addEventListener(type, handler,
     { capture: true, passive: true, signal: caretListeners.signal });
   trackCaretContact("touchstart", event => {
+    const previous = completedCaretContact;
     completedCaretContact = null;
     const touch = event.touches[0];
+    const target = event.target instanceof Element ? event.target : event.target?.parentElement;
+    const multiTap = touch && previous && !previous.cancelled && !previous.moved &&
+      previous.ended - previous.started <= 320 && performance.now() - previous.ended < 350 &&
+      Math.hypot(touch.clientX - previous.x, touch.clientY - previous.y) < 24;
     caretContact = event.touches.length === 1 && editor.view.dom.contains(event.target)
-      ? { tap: ++caretTapSequence, id: touch.identifier, x: touch.clientX, y: touch.clientY, started: performance.now(), moved: false } : null;
+      ? { tap: ++caretTapSequence, id: touch.identifier, x: touch.clientX, y: touch.clientY,
+        started: performance.now(), moved: false, multiTap: !!multiTap,
+        controlAtStart: !!target?.closest(caretControls),
+        gridID: target?.closest(gridCardSurface)?.dataset.vellixBlockId || null,
+        selectionActive: (document.documentElement.dataset.vellixSelectionMode || "off") !== "off" } : null;
   });
   trackCaretContact("touchmove", event => {
     if (!caretContact) return;
@@ -151,11 +163,23 @@ enum MobileEditorInteractions {
     }
   });
   const finishCaretContact = event => {
-    if (!caretContact || ![...event.changedTouches].some(item => item.identifier === caretContact.id)) return;
-    completedCaretContact = { ...caretContact, ended: performance.now(), cancelled: event.type === "touchcancel" };
+    const touch = caretContact && [...event.changedTouches].find(item => item.identifier === caretContact.id);
+    if (!touch) return;
+    const completed = { ...caretContact, ended: performance.now(), cancelled: event.type === "touchcancel" };
+    completedCaretContact = completed;
     caretContact = null;
-    if (!completedCaretContact.moved) caretDiagnostic(completedCaretContact.cancelled ? "contact-cancelled" : "contact-ended",
-      completedCaretContact.tap, { durationMS: Math.round(completedCaretContact.ended - completedCaretContact.started) });
+    const target = event.target instanceof Element ? event.target : event.target?.parentElement;
+    if (!completed.moved) caretDiagnostic(completed.cancelled ? "contact-cancelled" : "contact-ended",
+      completed.tap, { durationMS: Math.round(completed.ended - completed.started),
+        target: target?.tagName || "-", targetConnected: !!target?.isConnected,
+        targetInside: !!target && editor.view.dom.contains(target),
+        bodyTarget: !!target?.closest(".penned-grid-card > .vellix-callout-text"),
+        gridAtStart: !!completed.gridID });
+    if (!completed.cancelled) {
+      try { focusTextAtTap(event, touch); }
+      catch (error) { caretDiagnostic("tap-error", completed.tap,
+        { source: "touchend", errorType: error?.name || "unknown" }); }
+    }
   };
   trackCaretContact("touchend", finishCaretContact);
   trackCaretContact("touchcancel", finishCaretContact);
@@ -173,27 +197,70 @@ enum MobileEditorInteractions {
     } }); } catch {}
   }
 
-  function focusTextAtTap(event) {
-    const target = event.target;
-    if (!(target instanceof Element) || !editor.view.dom.contains(target)) return;
+  function applyTapCaret(position) {
+    const applied = editor.chain().setTextSelection(position).command(({ tr }) => {
+      tr.setMeta("pointer", true).setMeta("addToHistory", false);
+      return true;
+    }).run();
+    if (applied) editor.view.focus();
+    return applied;
+  }
+
+  function verifyTapCaret(tap, source, expected) {
+    if (window.PENNED_CARET_DIAGNOSTICS !== true) return;
+    const view = editor.view, expectedDoc = view.state.doc;
+    requestAnimationFrame(() => {
+      if (editor.isDestroyed || view.state.doc !== expectedDoc || caretTapSequence !== tap) return;
+      const range = document.getSelection();
+      let nativePosition = -1;
+      try { if (range?.isCollapsed && view.dom.contains(range.anchorNode)) nativePosition = view.posAtDOM(range.anchorNode, range.anchorOffset); } catch {}
+      const ready = view.hasFocus() && view.state.selection.empty && view.state.selection.from === expected && nativePosition === expected;
+      caretDiagnostic(ready ? "tap-verified" : "tap-not-ready", tap, { source, expected, nativePosition });
+    });
+  }
+
+  function focusTextAtTap(event, touch = null) {
+    const originalTarget = event.target instanceof Element ? event.target : event.target?.parentElement;
+    // Touch targets belong to the initial contact, not necessarily the live
+    // text DOM after ProseMirror reconciles it. Resolve the release point anew.
+    const target = touch ? document.elementFromPoint(touch.clientX, touch.clientY) : event.target;
+    if (!touch && (!(target instanceof Element) || !editor.view.dom.contains(target))) return;
     const contact = completedCaretContact && performance.now() - completedCaretContact.ended < 700 ? completedCaretContact : null;
     const tap = contact?.tap ?? ++caretTapSequence;
-    const skipped = reason => caretDiagnostic("tap-skipped", tap, { reason, target: target.tagName });
-    caretDiagnostic("tap-received", tap, { target: target.tagName, detail: event.detail });
-    if (event.defaultPrevented || event.button !== 0 || event.detail !== 1 ||
-        !editable() || editor.view.composing || window.PennedBlockSelection?.consumesClick(event) ||
+    const source = touch ? "touchend" : "click";
+    const selectionActive = !editable() || (touch && contact?.selectionActive);
+    const moved = contact?.moved || (touch && contact &&
+      Math.hypot(touch.clientX - contact.x, touch.clientY - contact.y) > 8);
+    const skipped = reason => caretDiagnostic("tap-skipped", tap, { reason, source, target: target?.tagName || "-" });
+    caretDiagnostic("tap-received", tap, { source, target: target?.tagName || "-", detail: event.detail,
+      originalTarget: originalTarget?.tagName || "-", originalConnected: !!originalTarget?.isConnected,
+      originalInside: !!originalTarget && editor.view.dom.contains(originalTarget),
+      originalHeader: !!originalTarget?.closest(".penned-grid-card-header"),
+      targetHeader: !!target?.closest(".penned-grid-card-header"),
+      controlAtStart: !!contact?.controlAtStart, viewConnected: editor.view.dom.isConnected,
+      targetChanged: target !== originalTarget });
+    if (touch && !contact) { skipped("touch-contact-unavailable"); return; }
+    if (!(target instanceof Element) || !editor.view.dom.contains(target)) {
+      skipped("release-point-outside-editor"); return;
+    }
+    if (event.defaultPrevented || (!touch && event.button !== 0) || (!touch && event.detail !== 1) ||
+        (touch && contact?.multiTap) ||
+        selectionActive || editor.view.composing || window.PennedBlockSelection?.consumesClick(event) ||
+        (touch && window.PennedBlockSelection?.hasActiveGesture) ||
         window.PennedBlockDragAndDrop?.ownsReorder || window.PennedBlockDragAndDrop?.busy) {
-      skipped(event.defaultPrevented ? "event-consumed" : event.button !== 0 ? "non-primary-button" : event.detail !== 1 ? "native-multitap"
-        : !editable() ? "read-only-or-block-selection" : editor.view.composing ? "composition"
-        : window.PennedBlockSelection?.consumesClick(event) ? "selection-gesture-click" : "reorder-or-transfer");
+      skipped(event.defaultPrevented ? "event-consumed" : !touch && event.button !== 0 ? "non-primary-button"
+        : (!touch && event.detail !== 1) || (touch && contact?.multiTap) ? "native-multitap"
+        : selectionActive ? "read-only-or-block-selection" : editor.view.composing ? "composition"
+        : window.PennedBlockSelection?.consumesClick(event) || (touch && window.PennedBlockSelection?.hasActiveGesture)
+          ? "selection-gesture-click" : "reorder-or-transfer");
       return;
     }
-    if (contact && (contact.cancelled || contact.moved || contact.ended - contact.started > 320)) {
-      skipped(contact.cancelled ? "cancelled-contact" : contact.moved ? "scroll-or-drag" : "long-press"); return;
+    if (contact && (contact.cancelled || moved || contact.ended - contact.started > 320)) {
+      skipped(contact.cancelled ? "cancelled-contact" : moved ? "scroll-or-drag" : "long-press"); return;
     }
-    if (target.closest(
-      "button, a, input, textarea, select, audio, video, iframe, [role='button'], [role='checkbox'], [contenteditable='false'], [inert], [hidden]",
-    )) { skipped("control-or-noneditable-content"); return; }
+    if (touch && !contact.gridID && !target.closest(gridCardSurface)) {
+      skipped("not-grid-card-contact"); return;
+    }
     const panel = target.closest(".penned-week-day-panel[data-active]");
     const calendar = panel?.closest(".penned-week-strip");
     if (calendar && (calendar.dataset.collapsed === "true" ||
@@ -201,9 +268,62 @@ enum MobileEditorInteractions {
     const native = document.getSelection();
     if (native && !native.isCollapsed) { skipped("native-text-range"); return; }
     const view = editor.view;
-    const text = textAtTap(event, templateEditing);
-    if (!text) { skipped("not-visible-editable-text-use-existing-gap-handler"); return; }
+    if (!touch && contact?.gapDocument === view.state.doc && contact.gapGridID &&
+        target.closest(gridCardSurface)?.dataset.vellixBlockId === contact.gapGridID &&
+        !target.closest(gridGapControls) && Math.hypot(event.clientX - contact.x, event.clientY - contact.y) <= 8) {
+      if (!applyTapCaret(contact.recoveredPosition)) { skipped("selection-command-rejected"); return; }
+      event.preventDefault(); event.stopImmediatePropagation();
+      caretDiagnostic("tap-grid-gap-click-deduplicated", tap, { source, expected: contact.recoveredPosition });
+      verifyTapCaret(tap, source, contact.recoveredPosition);
+      return;
+    }
+    // Use the same contact-ending path before hit testing or focusing, even if
+    // its window listener was rebound after the caret listener.
+    if (touch && window.PennedBlockDragAndDrop?.finishTextTap(event) === false) {
+      skipped("reorder-contact-not-released"); return;
+    }
+    if (touch && !contact.controlAtStart && !target.closest(gridGapControls)) {
+      const gaps = editor.storage.pennedGridCardCaret;
+      if (typeof gaps?.placeGap !== "function") {
+        caretDiagnostic("tap-grid-gap-unavailable", tap, { source, reason: "editor-bundle-update-required" });
+      } else {
+        // The shared gap engine runs before the text-box check, just as it does
+        // outside cards. It alone owns paragraph creation and empty-slot reuse.
+        const gap = gaps.placeGap({ target, clientX: touch.clientX, clientY: touch.clientY, gridID: contact.gridID });
+        if (gap) {
+          contact.recoveredPosition = gap.position;
+          contact.gapDocument = view.state.doc;
+          contact.gapGridID = gap.gridID;
+          caretDiagnostic(gap.inserted ? "tap-grid-gap-inserted" : "tap-grid-gap-reused", tap,
+            { source, blockID: gap.gridID, paragraphID: gap.paragraphID, expected: gap.position });
+          verifyTapCaret(tap, source, gap.position);
+          return;
+        }
+      }
+    }
+    if ((touch && contact.controlAtStart) || target.closest(caretControls)) {
+      skipped("control-or-noneditable-content"); return;
+    }
+    const text = textAtTap(touch ? { target, clientX: touch.clientX, clientY: touch.clientY } : event, templateEditing);
+    if (!text) {
+      skipped(touch ? "no-grid-gap-or-visible-editable-text" : "not-visible-editable-text-use-existing-gap-handler"); return;
+    }
     const { hit, position } = text;
+    if (touch) {
+      let grid = null, gridDOM = null;
+      for (let depth = position.depth; depth > 0; depth--) {
+        if (position.node(depth).type.name === "gridCard") {
+          grid = position.node(depth); gridDOM = view.nodeDOM(position.before(depth)); break;
+        }
+      }
+      if (!grid) { skipped("release-text-outside-grid-card"); return; }
+      if ((contact.gridID && grid.attrs.id !== contact.gridID) ||
+          !(gridDOM instanceof Element) || !gridDOM.contains(target)) {
+        skipped("grid-card-contact-mismatch"); return;
+      }
+      caretDiagnostic("tap-grid-body-resolved", tap, { source, blockID: grid.attrs.id,
+        expected: hit.pos, type: position.parent.type.name });
+    }
     if (calendar) {
       let inPanel = false;
       for (let depth = position.depth; depth > 0; depth--) {
@@ -219,32 +339,22 @@ enum MobileEditorInteractions {
       nativeMatches = !!native?.anchorNode && view.posAtDOM(native.anchorNode, native.anchorOffset) === hit.pos;
     } catch { /* A stale native caret is the recovery case. */ }
     if (view.hasFocus() && view.state.selection.empty && view.state.selection.from === hit.pos && nativeMatches) {
-      caretDiagnostic("tap-already-ready", tap, { expected: hit.pos, type: position.parent.type.name }); return;
+      const duplicate = !touch && contact?.recoveredPosition === hit.pos;
+      if (duplicate) { event.preventDefault(); event.stopImmediatePropagation(); }
+      caretDiagnostic(duplicate ? "tap-click-deduplicated" : "tap-already-ready", tap,
+        { source, expected: hit.pos, type: position.parent.type.name }); return;
     }
     // Change only the caret. Do not append content or reuse the last date's caret.
-    const applied = editor.chain().setTextSelection(hit.pos).command(({ tr }) => {
-      tr.setMeta("pointer", true).setMeta("addToHistory", false);
-      return true;
-    }).run();
-    if (!applied) { skipped("selection-command-rejected"); return; }
-    view.focus();
-    event.preventDefault();
-    // Run before generic gap/click handlers, which must not retarget a caret
-    // already placed in existing text during this same user activation.
-    event.stopImmediatePropagation();
-    caretDiagnostic("tap-reconciled", tap, { expected: hit.pos, type: position.parent.type.name,
-      context: templateEditing ? "template" : calendar ? "calendar" : "document" });
-    if (window.PENNED_CARET_DIAGNOSTICS === true) {
-      const expectedDoc = view.state.doc;
-      requestAnimationFrame(() => {
-        if (editor.isDestroyed || view.state.doc !== expectedDoc || caretTapSequence !== tap) return;
-        const range = document.getSelection();
-        let nativePosition = -1;
-        try { if (range?.isCollapsed && view.dom.contains(range.anchorNode)) nativePosition = view.posAtDOM(range.anchorNode, range.anchorOffset); } catch {}
-        const ready = view.hasFocus() && view.state.selection.empty && view.state.selection.from === hit.pos && nativePosition === hit.pos;
-        caretDiagnostic(ready ? "tap-verified" : "tap-not-ready", tap, { expected: hit.pos, nativePosition });
-      });
+    if (!applyTapCaret(hit.pos)) { skipped("selection-command-rejected"); return; }
+    if (touch) contact.recoveredPosition = hit.pos;
+    else {
+      event.preventDefault();
+      // Leave touch delivery intact; consume only the later compatibility click.
+      event.stopImmediatePropagation();
     }
+    caretDiagnostic("tap-reconciled", tap, { source, expected: hit.pos, type: position.parent.type.name,
+      context: templateEditing ? "template" : calendar ? "calendar" : touch ? "grid-card" : "document" });
+    verifyTapCaret(tap, source, hit.pos);
     if (calendar) window.webkit?.messageHandlers?.tiptap?.postMessage({ kind: "calendarDiagnostic", payload: {
       stage: "nested-text-caret", blockID: calendar.dataset.vellixBlockId,
       date: panel.getAttribute("data-week-date"), pos: hit.pos, type: position.parent.type.name,
@@ -255,6 +365,7 @@ enum MobileEditorInteractions {
     window.removeEventListener("click", focusTextAtTap, true);
     caretListeners.abort(); caretContact = null; completedCaretContact = null;
   });
+  caretDiagnostic("controller-installed", 0, { revision: "grid-body-gaps-v3" });
 
   function publishHistory(force = false) {
     const canUndo = editor.can().undo(), canRedo = editor.can().redo();

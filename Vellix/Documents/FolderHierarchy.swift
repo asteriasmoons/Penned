@@ -37,6 +37,10 @@ nonisolated struct FolderHierarchy {
             $0.folderID == id && $0.parentDocumentID == nil && !$0.isTrashed && !$0.isArchived
         }.count
     }
+
+    func itemCount(in id: String, documentCountsByFolder: [String?: Int]) -> Int {
+        children(of: id).count + documentCountsByFolder[id, default: 0]
+    }
 }
 
 struct FolderEditorRequest: Identifiable {

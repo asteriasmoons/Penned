@@ -49,6 +49,7 @@ final class LibrarySyncEngine: CKSyncEngineDelegate {
     private let store: LibrarySyncStore
     private let attachments: AttachmentStore
     private let currentOwner: () -> String?
+    private let verifyLegacyProvider: @MainActor () async throws -> Void
     typealias ApplyIncoming = @MainActor (LibrarySyncProtection) throws -> Bool
     private let importChanges: (@escaping ApplyIncoming) async throws -> Bool
     private let report: (String) -> Void
@@ -76,10 +77,12 @@ final class LibrarySyncEngine: CKSyncEngineDelegate {
 
     init(store: LibrarySyncStore, attachments: AttachmentStore,
          currentOwner: @escaping () -> String?,
+         verifyLegacyProvider: @escaping @MainActor () async throws -> Void,
          resumeImportsOn: AnyPublisher<Void, Never>? = nil,
          importChanges: @escaping (@escaping ApplyIncoming) async throws -> Bool,
          report: @escaping (String) -> Void) {
         self.store = store; self.attachments = attachments; self.currentOwner = currentOwner
+        self.verifyLegacyProvider=verifyLegacyProvider
         self.importChanges = importChanges; self.report = report
         container = CKContainer(identifier: "iCloud.im.lystaria.Penned")
         accountObserver = NotificationCenter.default.addObserver(forName: .CKAccountChanged, object: nil, queue: nil) { [weak self] _ in
@@ -181,6 +184,8 @@ final class LibrarySyncEngine: CKSyncEngineDelegate {
     }
 
     private func validateContext() async throws {
+        try validateWorkspace()
+        try await verifyLegacyProvider()
         try validateWorkspace()
         let check: (id: UUID, task: Task<String, Error>)
         if let identityCheck { check = identityCheck }
@@ -316,6 +321,10 @@ final class LibrarySyncEngine: CKSyncEngineDelegate {
         try validateWorkspace()
         if let callbackFailure { throw callbackFailure.error }
         guard retryTask == nil else { return }
+        // Check before preparing a zone, importing, or sending. Delegate
+        // validation repeats this immediately before CloudKit operations.
+        try await verifyLegacyProvider()
+        try validateWorkspace()
         passPhase = "checkLocalWork"
         if !fetch, onlyWhenLocalWorkExists, !(try await store.hasLocalWork()) { return }
         try validateWorkspace()
@@ -623,7 +632,12 @@ final class LibrarySyncEngine: CKSyncEngineDelegate {
 
     nonisolated private static func isRecoverable(_ error: Error) -> Bool {
         if error is CancellationError || PennedCrashLog.isTemporarySQLiteError(error) { return true }
-        if let syncError = error as? LibrarySyncError, case .assetMissing = syncError { return true }
+        if let syncError = error as? LibrarySyncError {
+            switch syncError {
+            case .assetMissing,.cloudVerificationUnavailable:return true
+            default:break
+            }
+        }
         if let fileError = error as? CocoaError, [.fileReadNoPermission, .fileReadNoSuchFile, .fileNoSuchFile].contains(fileError.code) {
             return true
         }

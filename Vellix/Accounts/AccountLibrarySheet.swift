@@ -75,7 +75,7 @@ struct AccountLibrarySheet: View {
                         .foregroundStyle(VellixSurface.violet).disabled(selectedSpaces.isEmpty)
                 }
 
-                if !revisions.isEmpty && workspace.syncRoute == .legacy {
+                if !revisions.isEmpty && (workspace.syncRoute == .legacy || workspace.syncRoute == .railway) {
                     Text("Recovery Revisions").font(.headline)
                     ForEach(revisions) { revision in
                         VStack(alignment: .leading, spacing: VellixSpacing.sm) {

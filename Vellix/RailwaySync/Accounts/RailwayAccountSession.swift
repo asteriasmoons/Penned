@@ -140,11 +140,18 @@ public actor RailwayAccountSession {
             throw error
         }
     }
-    public func request<T:Decodable & Sendable>(_ type:T.Type,_ method:String,_ path:[String],query:[URLQueryItem]=[],body:RailwayJSON?=nil)async throws->T {
+    public func request<T:Decodable & Sendable>(_ type:T.Type,_ method:String,_ path:[String],query:[URLQueryItem]=[],body:RailwayJSON?=nil,using requestTransport:RailwayTransport?=nil)async throws->T {
         let fence=generation
+        let network=requestTransport ?? transport
         let result:T
-        do{result=try await transport.json(type,method,path,query:query,token:token(),body:body)}
-        catch RailwayError.http(401,_,_){result=try await transport.json(type,method,path,query:query,token:token(forceRefresh:true),body:body)}
+        do{
+            let bearer=try await token();guard fence==generation else{throw RailwayError.signedOut}
+            result=try await network.json(type,method,path,query:query,token:bearer,body:body)
+        }catch RailwayError.http(401,_,_){
+            guard fence==generation else{throw RailwayError.signedOut}
+            let bearer=try await token(forceRefresh:true);guard fence==generation else{throw RailwayError.signedOut}
+            result=try await network.json(type,method,path,query:query,token:bearer,body:body)
+        }
         guard fence==generation else{throw RailwayError.signedOut};return result
     }
     // The workspace coordinator must stop sync and invalidate the old scoped AppDatabase before invoking.

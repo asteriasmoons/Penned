@@ -12,11 +12,19 @@ nonisolated public struct RailwayMigrationManifest:Codable,Equatable,Sendable {
 nonisolated struct RailwayMigrationRow:Codable,Equatable,Sendable {
     let resource:String;let key:[String:String];let changedAt:String;let deleted:Bool;let payload:RailwayJSON?
     var name:String{RailwayRecordKey(resource:resource,key:key).stable}
-    enum CodingKeys:String,CodingKey{case resource,key,changedAt,deleted,payload}
+    // Optional conditional base used only for secondary-device reconciliation.
+    // Omit it on existing migration and native transaction rows to retain their
+    // original canonical bytes and idempotent manifests.
+    let baseRevision:String?
+    init(resource:String,key:[String:String],changedAt:String,deleted:Bool,payload:RailwayJSON?,baseRevision:String?=nil){
+        self.resource=resource;self.key=key;self.changedAt=changedAt;self.deleted=deleted;self.payload=payload;self.baseRevision=baseRevision
+    }
+    enum CodingKeys:String,CodingKey{case resource,key,changedAt,deleted,payload,baseRevision}
     func encode(to encoder:Encoder)throws{
         var c=encoder.container(keyedBy:CodingKeys.self)
         try c.encode(resource,forKey:.resource);try c.encode(key,forKey:.key);try c.encode(changedAt,forKey:.changedAt);try c.encode(deleted,forKey:.deleted)
         if let payload{try c.encode(payload,forKey:.payload)}else{try c.encodeNil(forKey:.payload)}
+        try c.encodeIfPresent(baseRevision,forKey:.baseRevision)
     }
 }
 nonisolated struct RailwayMigrationAsset:Codable,Equatable,Sendable {
@@ -75,7 +83,7 @@ nonisolated struct RailwayMigrationState:Codable,Sendable {
 nonisolated final class RailwayMigrationLogStore:@unchecked Sendable {
     private let database:AppDatabase
     let libraryID:String
-    private let logger=Logger(subsystem:Bundle.main.bundleIdentifier ?? "Penned",category:"RailwayMigration")
+    private let logger=Logger(subsystem:Bundle.main.bundleIdentifier ?? "Penned",category:"PennedCloudMigration")
     init(database:AppDatabase,libraryID:String)throws{
         guard database.libraryID==libraryID,libraryID != "local",libraryID != "*"else{throw RailwayError.accountMismatch}
         self.database=database;self.libraryID=libraryID
@@ -94,6 +102,8 @@ nonisolated final class RailwayMigrationLogStore:@unchecked Sendable {
             try db.execute(sql:"INSERT INTO railwayMigrationLog(libraryID,occurredAt,event,rows,assets) VALUES(?,?,?,?,?)",arguments:[libraryID,Date().timeIntervalSince1970,event,rows,assets])
         }
         logger.notice("phase=\(event,privacy:.public) rows=\(rows ?? 0,privacy:.public) assets=\(assets ?? 0,privacy:.public)")
+        PennedMigrationDiagnostics.shared.record("migration_phase",fields:["phase":event,"migrationID":state.migrationID,"rows":rows ?? 0,"assets":assets ?? 0])
+        print("[Penned Cloud Migration] phase=\(event) rows=\(rows ?? 0) assets=\(assets ?? 0)")
     }
     // Record the irreversible provider switch and remove the write fence in
     // one SQLite transaction. A crash cannot leave legacy enabled after cutover.
@@ -142,6 +152,8 @@ nonisolated final class RailwayMigrationLogStore:@unchecked Sendable {
             try db.execute(sql:"INSERT INTO railwayMigrationLog(libraryID,occurredAt,event,rows,assets,code) VALUES(?,?,?,?,?,?)",arguments:[libraryID,Date().timeIntervalSince1970,event,rows,assets,code])
         }
         logger.notice("event=\(event,privacy:.public) rows=\(rows ?? 0,privacy:.public) assets=\(assets ?? 0,privacy:.public) code=\(code ?? "none",privacy:.public)")
+        PennedMigrationDiagnostics.shared.record("migration_progress",fields:["stage":event,"rows":rows ?? 0,"assets":assets ?? 0,"code":code ?? "none"])
+        print("[Penned Cloud Migration] event=\(event) rows=\(rows ?? 0) assets=\(assets ?? 0) code=\(code ?? "none")")
     }
 }
 // The legacy source remains active until a verified remote commit. A protected
@@ -186,6 +198,7 @@ actor RailwayMigrationCoordinator {
         }
         try await destination.begin(id:id,libraryID:libraryID,manifest:manifest)
         let rows=package.rows
+        print("[Penned Cloud Migration] upload started: \(rows.count) records, \(package.assets.count) attachments")
         for start in stride(from:0,to:rows.count,by:50){
             try Task.checkCancellation()
             let end=min(start+50,rows.count)
@@ -194,6 +207,7 @@ actor RailwayMigrationCoordinator {
         }
         for (index,asset) in package.assets.enumerated(){
             try Task.checkCancellation()
+            print("[Penned Cloud Migration] uploading attachment \(index+1)/\(package.assets.count), bytes=\(asset.bytes)")
             let file=try await source.fileURL(path:asset.path)
             try RailwayFileIntegrity.verify(file,sha256:asset.sha256,bytes:asset.bytes)
             try await destination.stageAsset(id:id,asset:asset,from:file)
@@ -243,6 +257,8 @@ actor RailwayMigrationCoordinator {
             guard let receipt=state.receipt else{throw RailwayError.migrationNotVerified}
             try await source.activateRailway(receipt:receipt)
             let permit=try log.complete(state)
+            PennedMigrationDiagnostics.shared.record("migration_cutover_succeeded",fields:["migrationID":state.migrationID,"rows":manifest.rows,"assets":manifest.assets])
+            print("[Penned Cloud Migration] SUCCESS — verified commit and local provider switch completed")
             fenced=false
             return permit
         }catch{
@@ -251,6 +267,7 @@ actor RailwayMigrationCoordinator {
             if fenced,let saved=try? log.state(),!RailwayMigrationCommitPolicy.mustRetainFence(phase:saved.phase.rawValue),saved.phase != .cutover{
                 do{try log.abortPrecommit();await source.releaseFenceKeepingLegacyActive()}catch{}
             }
+            PennedCloudRollout.traceFailure(error)
             try? log.log("retry_required",code:error is CancellationError ? "cancelled":"migration_not_completed")
             throw error
         }

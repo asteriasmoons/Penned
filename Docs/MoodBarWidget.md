@@ -1,5 +1,27 @@
 # Mood Bar Widget
 
+## Mac Shared-Sheet Adapter - November 27, 2026
+
+The shared settings sheet called `session.moodBarSetAttr`, but PennedMac's separate
+editor-session adapter did not implement that method. It now forwards the existing
+`moodBarSetAttr` command with `blockID`, `key` and `value`, guarded by the loaded,
+rendered and editable Mac document state. The existing JavaScript validation and
+transaction/snapshot pipeline remain responsible for applying and persisting the
+settings; this is not a separate widget implementation.
+
+The size control uses an explicit `Binding<String>`, matching its `half` and `full`
+tags. An optional `canEdit` callback prevents stale Mac sheet actions from changing
+an inactive or replaced document; its default preserves existing iPhone/iPad
+callers. The Mac model receives the existing Mood Bar settings request, and the
+native presentation reuses `MoodBarSettingsSheet` only in the active unlocked
+editor. Tab/document changes and editor locking dismiss the request.
+
+No Mood Bar dimensions, assets, colors, settings, long-press behavior, selection,
+drag/drop, document JSON or preview rendering was changed. No builds or tests were
+run for this correction. See [Mac Workspace](MacWorkspace.md#shared-editor-adapter-corrections---november-27-2026)
+for the accompanying shared conversion/picker adapter corrections, file inventory
+and verification limits.
+
 ## Current Shared Layout
 
 See [Shared Document Widget Layout](WidgetLayoutSystem.md) for the current

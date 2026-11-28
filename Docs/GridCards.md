@@ -25,6 +25,33 @@ does not change Grid Cards or the legacy Grid Card migration.
   cards and other content start a separate row. The layout creates no saved
   row objects, so neighboring cards stay independently selectable and editable.
 
+## Empty Editable Areas on iOS
+
+Grid Card taps use the same gap detection and temporary caret-slot insertion
+helpers as the document, not a paragraph-only editing exception. A short tap in
+a valid empty editable area before, between, or beneath content can create a
+paragraph inside the card. Neighboring content can be any supported block type;
+it does not have to be a pair of paragraphs. The unused area created by a card's
+minimum height is included. Existing adjacent empty paragraphs are reused.
+
+The icon/title header and embedded non-editable controls remain controls. Actual
+text taps retain the live-target text-caret correction. Scrolling, block selection,
+drag selection, and the 1.5-second move hold are not changed by gap insertion.
+
+The iOS host calls the shared editor's `editor.storage.pennedGridCardCaret.placeGap`
+synchronously during the completed touch, before text-only recovery. The shared
+gap engine receives a card-bounded scope so it cannot insert into the outer
+document when WebKit returns a nearby position outside the card. The normal
+unscoped document click/insertion path is unchanged.
+
+This extension changes `penned-editor/src/caret-slots.js` and `editor.js`, so it
+requires `npm run build` from `/Users/asteriasmoons/Desktop/penned-editor` before
+building/running Penned in Xcode. The generated bundle is not hand-edited. No
+builds or tests were run for this change. On-device parity for all requested empty
+areas still needs confirmation; the earlier existing-text correction was confirmed
+by the user. See [Editor Interaction Fixes](EditorInteractionFixes.md) for events
+under `[Penned Caret]` and the implementation report.
+
 ## Compatibility
 
 The legacy `callout` node loads as `gridCard`, with the same ID, icon,

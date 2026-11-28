@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 struct MacDocumentBrowser: View {
@@ -6,30 +7,61 @@ struct MacDocumentBrowser: View {
     @ObservedObject var tab: MacWorkspaceTab
     @ObservedObject var environment: AppEnvironment
     @ObservedObject private var browser: MacBrowserState
+    @ObservedObject private var store: LibraryBrowseStore
     @FocusState private var searchFocused: Bool
     @State private var width: CGFloat = 800
+    @State private var boundedMatches: Set<String>?
     private let previewHeightFraction: CGFloat = 0.65
     init(workspace: MacWorkspaceModel, tab: MacWorkspaceTab) {
-        self.workspace = workspace; self.tab = tab; environment = workspace.environment; browser = tab.browser
+        self.workspace = workspace; self.tab = tab; environment = workspace.environment; browser = tab.browser; store = tab.browser.library
     }
-    private var allRecords: [DocumentRecord] {
-        let overview = environment.overview
-        if !tab.location.tagIDs.isEmpty { return (try? environment.tags.snapshot(selected: tab.location.tagIDs).documents.map(\.document)) ?? [] }
-        if let folder = tab.location.folderID {
-            return overview.all.filter { $0.folderID == (folder == "__unsorted" ? nil : folder) && $0.parentDocumentID == nil }
+    private var paginatedScope: LibraryBrowseStore.Scope? {
+        if !tab.location.tagIDs.isEmpty { return nil }
+        if let folder = tab.location.folderID { return .folder(folder == "__unsorted" ? nil : folder) }
+        switch tab.location.destination {
+        case .trash, .starred, .recents, .home, .templates: return nil
+        case .collections: return .collections
+        default: return .all
         }
+    }
+    private var boundedSummaries: [DocumentSummary] {
+        let overview = environment.overview
+        if !tab.location.tagIDs.isEmpty { return (try? environment.tags.snapshot(selected: tab.location.tagIDs).documents.map { DocumentSummary($0.document) }) ?? [] }
         switch tab.location.destination {
         case .trash: return overview.trashed
         case .starred: return overview.favorites
         case .recents, .home: return overview.recent
-        case .templates: return overview.templates.compactMap { overview.templateDocuments[$0.id] }
-        case .collections:
-            return overview.all.filter { !((try? environment.collections.repository.collectionIDs(forDocument: $0.id)) ?? []).isEmpty }
-        default: return overview.all.filter { $0.parentDocumentID == nil }
+        case .templates: return overview.templates.compactMap { overview.templateDocuments[$0.id].map(DocumentSummary.init) }
+        default: return []
         }
     }
-    private var records: [DocumentRecord] {
-        browser.sort.sorted(allRecords.filter { browser.query.isEmpty || $0.title.localizedCaseInsensitiveContains(browser.query) || $0.plainText.localizedCaseInsensitiveContains(browser.query) })
+    private var records: [DocumentSummary] {
+        if paginatedScope != nil { return store.items }
+        let query = browser.query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return browser.sort.sorted(boundedSummaries.filter {
+            query.isEmpty || (boundedMatches?.contains($0.id) ?? $0.title.localizedCaseInsensitiveContains(query))
+        })
+    }
+    private var configurationKey: String {
+        [tab.location.destination.rawValue, tab.location.folderID ?? "-", tab.location.tagIDs.sorted().joined(separator: ","),
+         browser.sort.rawValue, browser.query, environment.activeSpace?.id ?? "-", String(environment.libraryGeneration),
+         String(describing: ObjectIdentifier(environment.documents))].joined(separator: "|")
+    }
+    private func refreshDocuments() {
+        if let scope = paginatedScope {
+            store.attach(environment.documents)
+            if !store.configure(scope: scope, sort: browser.sort.summarySort, query: browser.query, searchesBody: true) { store.refresh() }
+        } else if tab.location.destination == .templates && tab.location.tagIDs.isEmpty {
+            let query = browser.query.trimmingCharacters(in: .whitespacesAndNewlines)
+            boundedMatches = Set(environment.overview.templateDocuments.values.filter {
+                query.isEmpty || $0.title.localizedCaseInsensitiveContains(query) || $0.plainText.localizedCaseInsensitiveContains(query)
+            }.map(\.id))
+        } else {
+            boundedMatches = try? environment.documents.fullTextMatches(amongst: boundedSummaries.map(\.id), query: browser.query, searchesBody: true)
+        }
+    }
+    private func loadMoreIfNeeded(_ document: DocumentSummary) {
+        if paginatedScope != nil { store.loadMoreIfNeeded(current: document) }
     }
     private var folders: [FolderRecord] {
         guard [.allDocuments, .folders].contains(tab.location.destination) else { return [] }
@@ -46,6 +78,10 @@ struct MacDocumentBrowser: View {
             else { gallery }
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
+        .task(id: configurationKey) { refreshDocuments() }
+        .onReceive(NotificationCenter.default.publisher(for: .pennedCollectionsChanged, object: environment.database)) { _ in
+            if tab.location.destination == .collections { refreshDocuments() }
+        }
         .onChange(of: environment.isLibrarySearchRequested) { _, requested in if requested && tab.id == workspace.activeID { searchFocused = true; environment.isLibrarySearchRequested = false } }
         .onChange(of: records.map(\.id)) { _, ids in browser.selectedIDs.formIntersection(Set(ids)) }
     }
@@ -79,7 +115,7 @@ struct MacDocumentBrowser: View {
                                 HStack(spacing: 10) {
                                     LibraryFolderIcon(folder: folder, size: 22)
                                     Text(folder.title).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
-                                    Text(String(FolderHierarchy(folders: environment.overview.folders).itemCount(in: folder.id, documents: environment.overview.all))).foregroundStyle(.secondary)
+                                    Text(String(FolderHierarchy(folders: environment.overview.folders).itemCount(in: folder.id, documentCountsByFolder: environment.overview.documentCountsByFolder))).foregroundStyle(.secondary)
                                 }.padding(12).background(VellixSurface.subtleFill, in: RoundedRectangle(cornerRadius: 6))
                             }.buttonStyle(.plain).contextMenu { FolderContextMenu(folder: folder) }
                         }
@@ -112,17 +148,17 @@ struct MacDocumentBrowser: View {
         .onKeyPress(.upArrow) { moveSelection(-columns); return .handled }
         .onDeleteCommand { workspace.requestTrash(browser.selectedIDs) }
     }
-    private var documentColumns: [[DocumentRecord]] {
+    private var documentColumns: [[DocumentSummary]] {
         let count = columns
-        var result = Array(repeating: [DocumentRecord](), count: count)
+        var result = Array(repeating: [DocumentSummary](), count: count)
         // Preview arrival must not move a document to a different column mid-click.
         for (index, document) in records.enumerated() {
             result[index % count].append(document)
         }
         return result
     }
-    private func card(_ document: DocumentRecord) -> some View {
-        LibraryDocumentPreview(document: document, visibleHeightFraction: previewHeightFraction)
+    private func card(_ document: DocumentSummary) -> some View {
+        LibraryDocumentCell(summary: document, visibleHeightFraction: previewHeightFraction)
             .overlay { RoundedRectangle(cornerRadius: 14).strokeBorder(browser.selectedIDs.contains(document.id) ? VellixSurface.violet : .clear, lineWidth: 2) }
             .contentShape(Rectangle())
             .onTapGesture(count: 2) { open(document) }
@@ -134,18 +170,20 @@ struct MacDocumentBrowser: View {
             .draggable("penned-document:" + document.id)
             .contextMenu { MacDocumentMenu(document: document, workspace: workspace) }
             .accessibilityAction(named: "Open") { open(document) }
+            .onAppear { loadMoreIfNeeded(document) }
     }
     private var list: some View {
         List(selection: $browser.selectedIDs) {
             ForEach(records) { document in
                 HStack(spacing: 12) {
-                    LibraryDocumentPreview(document: document, fixedAspectRatio: 0.72, showsStar: false, cornerRadius: 3).frame(width: 30, height: 42)
+                    LibraryDocumentCell(summary: document, fixedAspectRatio: 0.72, showsStar: false, cornerRadius: 3).frame(width: 30, height: 42)
                     Text(document.title).fontWeight(.bold).frame(maxWidth: .infinity, alignment: .leading)
                     if document.isFavorite { LibraryIcon(name: "starfill", size: 13).foregroundStyle(VellixSurface.gold) }
                     Text(document.updatedAt, style: .date).font(.caption).foregroundStyle(.secondary)
                 }.tag(document.id).padding(.vertical, 3).contentShape(Rectangle())
                     .onTapGesture(count: 2) { open(document) }
                     .contextMenu { MacDocumentMenu(document: document, workspace: workspace) }
+                    .onAppear { loadMoreIfNeeded(document) }
             }
         }.scrollContentBackground(.hidden)
             .onKeyPress(.return) { openSelection(); return .handled }.onDeleteCommand { workspace.requestTrash(browser.selectedIDs) }
@@ -157,7 +195,7 @@ struct MacDocumentBrowser: View {
             }.buttonStyle(.plain)
         }.scrollContentBackground(.hidden)
     }
-    private func open(_ document: DocumentRecord) {
+    private func open(_ document: DocumentSummary) {
         if document.isTrashed { return }
         if tab.location.destination == .templates, let template = environment.overview.templates.first(where: { environment.overview.templateDocuments[$0.id]?.id == document.id }) {
             if template.isBuiltIn {
@@ -173,18 +211,25 @@ struct MacDocumentBrowser: View {
     private func openSelection() { if let document = records.first(where: { browser.selectedIDs.contains($0.id) }) { open(document) } }
     private func moveSelection(_ offset: Int) {
         guard !records.isEmpty else { return }
+        if let current = records.first(where: { browser.selectedIDs.contains($0.id) }) { loadMoreIfNeeded(current) }
         let index = records.firstIndex(where: { browser.selectedIDs.contains($0.id) }) ?? (offset > 0 ? -1 : records.count)
         browser.selectedIDs = [records[min(max(index + offset, 0), records.count - 1)].id]
     }
 }
 
 struct MacDocumentMenu: View {
-    let document: DocumentRecord
+    let document: DocumentSummary
     @ObservedObject var workspace: MacWorkspaceModel
+    init(document: DocumentSummary, workspace: MacWorkspaceModel) {
+        self.document = document; self.workspace = workspace
+    }
+    init(document: DocumentRecord, workspace: MacWorkspaceModel) {
+        self.init(document: DocumentSummary(document), workspace: workspace)
+    }
     var body: some View {
         if document.isTrashed {
-            Button("Restore") { workspace.environment.restore(document) }
-            Button("Delete Permanently", role: .destructive) { workspace.environment.documentPendingDeletion = document }
+            Button("Restore") { workspace.perform { workspace.environment.restore(try resolvedDocument()) } }
+            Button("Delete Permanently", role: .destructive) { workspace.perform { workspace.environment.documentPendingDeletion = try resolvedDocument() } }
         } else {
             Button("Open") { open(newTab: false) }
             Button("Open in New Tab") { open(newTab: true) }
@@ -202,6 +247,12 @@ struct MacDocumentMenu: View {
         }
     }
 
+    private func resolvedDocument() throws -> DocumentRecord {
+        guard workspace.isAuthorized else { throw LibraryError.wrongOwner }
+        if let templateDocument = workspace.environment.overview.templateDocuments.values.first(where: { $0.id == document.id }) { return templateDocument }
+        return try workspace.environment.documents.requireDocument(id: document.id)
+    }
+
     private func open(newTab: Bool) {
         workspace.perform {
             let environment = workspace.environment
@@ -210,7 +261,7 @@ struct MacDocumentMenu: View {
                let template = environment.overview.templates.first(where: { environment.overview.templateDocuments[$0.id]?.id == document.id }),
                !template.isBuiltIn {
                 target = try environment.documentForTemplateEditing(template)
-            } else { target = document }
+            } else { target = try resolvedDocument() }
             try await workspace.open(target, newTab: newTab)
         }
     }

@@ -26,7 +26,20 @@ nonisolated final class RailwayLegacyCapture:@unchecked Sendable {
     }
     func capture(libraryID:String,ownerKey:String)throws->RailwayMigrationPackage{
         guard database.libraryID==libraryID,RailwayAccountSession.libraryID(ownerKey:ownerKey)==libraryID else{throw RailwayError.accountMismatch}
-        let captured=try database.read{db->([RailwayMigrationRow],Set<String>) in
+        let captured=try database.read{db in try captureRows(in:db,libraryID:libraryID,ownerKey:ownerKey)}
+        var manifest:[RailwayMigrationAsset]=[]
+        for path in captured.1.sorted(){
+            try Task.checkCancellation()
+            let url=try attachments.validatedFileURL(relativePath:path)
+            let digest=try RailwayFileIntegrity.digest(url)
+            manifest.append(.init(path:path,sha256:digest.sha256,bytes:digest.bytes))
+        }
+        return .init(rows:captured.0,assets:manifest)
+    }
+    // Secondary adoption reads the exact same authored graph inside the atomic
+    // local switch transaction, without requiring uncached remote attachments.
+    func captureRows(in db:Database,libraryID:String,ownerKey:String)throws->([RailwayMigrationRow],Set<String>){
+        guard database.libraryID==libraryID,RailwayAccountSession.libraryID(ownerKey:ownerKey)==libraryID else{throw RailwayError.accountMismatch}
             guard try LibraryAccess.current(in:db)==libraryID,
                   try String.fetchOne(db,sql:"SELECT ownerKey FROM libraries WHERE id=?",arguments:[libraryID])==ownerKey else{throw RailwayError.accountMismatch}
             var rows:[String:RailwayMigrationRow]=[:],paths=Set<String>()
@@ -63,14 +76,5 @@ nonisolated final class RailwayLegacyCapture:@unchecked Sendable {
                 if rows[row.name]==nil{rows[row.name]=row}
             }
             return(Array(rows.values).sorted{$0.name<$1.name},paths)
-        }
-        var manifest:[RailwayMigrationAsset]=[]
-        for path in captured.1.sorted(){
-            try Task.checkCancellation()
-            let url=try attachments.validatedFileURL(relativePath:path)
-            let digest=try RailwayFileIntegrity.digest(url)
-            manifest.append(.init(path:path,sha256:digest.sha256,bytes:digest.bytes))
-        }
-        return .init(rows:captured.0,assets:manifest)
     }
 }

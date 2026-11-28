@@ -81,6 +81,8 @@ nonisolated public struct RailwaySyncPreferences:Codable,Equatable,Sendable {
     public init(){}
 }
 nonisolated public struct RailwaySyncStatus:Codable,Sendable {
+    public let legacyMigrationCommitted:Bool?
+    let legacyMigrationReceipt:RailwayMigrationReceipt?
     public let initialized:Bool;public let paused:Bool;public let lastSuccessAt:String?;public let acknowledgedCursor:String;public let headCursor:String
     public let snapshotRequired:Bool;public let preferences:RailwayJSON;public let diagnostics:RailwayJSON;public let operations:[RailwayJSON];public let transfers:[RailwayJSON];public let errors:[RailwayJSON]
 }

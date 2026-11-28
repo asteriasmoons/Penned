@@ -12,6 +12,7 @@ final class LibraryBrowseStore: ObservableObject {
     enum Scope: Equatable {
         case all
         case folder(String?)   // nil == the "Unsorted" bucket
+        case collections
     }
 
     @Published private(set) var items: [DocumentSummary] = []
@@ -35,21 +36,26 @@ final class LibraryBrowseStore: ObservableObject {
     }
 
     func attach(_ documents: DocumentRepository) {
-        if self.documents == nil { self.documents = documents }
+        if self.documents !== documents {
+            self.documents = documents
+            signature = nil
+        }
     }
 
     // Reconfigures the browse parameters and reloads from the first page only when
     // something actually changed, so ordinary view updates don't re-query.
-    func configure(scope: Scope, sort: DocumentSummarySort, query: String, searchesBody: Bool) {
+    @discardableResult
+    func configure(scope: Scope, sort: DocumentSummarySort, query: String, searchesBody: Bool) -> Bool {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let next = Self.signature(scope: scope, sort: sort, query: trimmed, searchesBody: searchesBody)
-        guard next != signature else { return }
+        let next = (documents?.spaceID ?? "-") + "|" + Self.signature(scope: scope, sort: sort, query: trimmed, searchesBody: searchesBody)
+        guard next != signature else { return false }
         signature = next
         self.scope = scope
         self.sort = sort
         self.query = trimmed
         self.searchesBody = searchesBody
         reload()
+        return true
     }
 
     func reload() {
@@ -131,6 +137,8 @@ final class LibraryBrowseStore: ObservableObject {
             return try documents.topLevelSummaries(sort: sort, query: query, searchesBody: searchesBody, after: cursor, limit: pageSize)
         case .folder(let id):
             return try documents.folderSummaries(folderID: id, sort: sort, query: query, searchesBody: searchesBody, after: cursor, limit: pageSize)
+        case .collections:
+            return try documents.collectionSummaries(sort: sort, query: query, searchesBody: searchesBody, after: cursor, limit: pageSize)
         }
     }
 
@@ -139,12 +147,14 @@ final class LibraryBrowseStore: ObservableObject {
         switch scope {
         case .all: scopeKey = "all"
         case .folder(let id): scopeKey = "folder:" + (id ?? "__unsorted")
+        case .collections: scopeKey = "collections"
         }
         let sortKey: String
         switch sort {
         case .updated: sortKey = "updated"
         case .created: sortKey = "created"
         case .title: sortKey = "title"
+        case .opened: sortKey = "opened"
         }
         return [scopeKey, sortKey, query, searchesBody ? "body" : "title"].joined(separator: "|")
     }

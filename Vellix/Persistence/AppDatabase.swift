@@ -745,6 +745,10 @@ extension DatabaseMigrator {
             try RailwayMigrationFence.refreshTriggers(in:db)
         }
 
+        migrator.registerMigration("v38_penned_cloud_retirement") { db in
+            try db.execute(sql:"CREATE TABLE IF NOT EXISTS pennedCloudRetirement(libraryID TEXT PRIMARY KEY,ownerKey TEXT NOT NULL)")
+        }
+
         return migrator
     }
 

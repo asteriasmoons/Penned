@@ -556,6 +556,31 @@ struct AccountEmailTests {
         #expect(state.errorMessage == AccountError.differentCloudAccount.localizedDescription)
     }
 
+    @Test func emailLogoutOffersOriginalAppleAccountAndReturnsToSameLibrary() async throws {
+        let (container, session, email, auth, cloud, state) = try fixture()
+        let apple = try auth.signIn(identity: AppleAccountIdentity(userID: "original-apple", email: "same@example.com", displayName: "Original Apple"), existingUsers: [], modelContext: container.mainContext)
+        state.setSignedIn(apple); await state.waitForProfileSync()
+        let appleIdentity = try #require(apple.identity)
+        let originalLibrary = LibraryRecord.accountID(ownerKey: appleIdentity.libraryOwnerKey)
+        let other = try await login("same@example.com", email: email, state: state)
+        let emailIdentity = try #require(other.identity)
+        #expect(state.savedAccountChoices.map(\.identity) == [appleIdentity])
+        await state.signOut()
+        #expect(state.currentUser == nil)
+        #expect(session.identity == nil)
+        #expect(Set(state.savedAccountChoices.compactMap(\.identity)) == [appleIdentity,emailIdentity])
+        #expect(email.signedOut == [emailIdentity])
+        let reopened = AppState(container: container, auth: auth, cloud: cloud)
+        await reopened.bootstrap()?.value
+        let original = try #require(reopened.savedAccountChoices.first(where: { $0.identity == appleIdentity }))
+        try await reopened.activate(original); await reopened.waitForProfileSync()
+        #expect(reopened.currentAccountIdentity == appleIdentity)
+        #expect(session.identity == appleIdentity)
+        #expect(LibraryRecord.accountID(ownerKey: try #require(reopened.currentAccountIdentity).libraryOwnerKey) == originalLibrary)
+        #expect(reopened.savedAccounts.count == 2)
+        #expect(cloud.profiles.count == 2)
+    }
+
     @Test func logoutRemovesOnlyTheSelectedEmailSession() async throws {
         let (_, session, email, _, cloud, state) = try fixture()
         let first = try await login("first@example.com", email: email, state: state)

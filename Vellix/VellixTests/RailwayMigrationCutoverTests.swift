@@ -88,6 +88,59 @@ struct RailwayMigrationCutoverTests {
         #expect(try SpaceRepository(database:database).space(id:space)?.title=="Retained source")
     }
 
+    @Test func tlsHandshakeFailureRetriesWithoutBypassingCertificateValidation() async throws {
+        var calls=0
+        let result=try await RailwayMigrationCommitPolicy.retryStage(delay:{_ in}) {
+            calls+=1
+            if calls==1{throw URLError(.secureConnectionFailed)}
+            return 42
+        }
+        #expect(result==42)
+        #expect(calls==2)
+        for code in [URLError.Code.serverCertificateUntrusted,.serverCertificateHasBadDate,.serverCertificateHasUnknownRoot,.serverCertificateNotYetValid,.clientCertificateRejected,.clientCertificateRequired] {
+            calls=0
+            await #expect(throws:URLError.self) {
+                _ = try await RailwayMigrationCommitPolicy.retryStage(delay:{_ in}) {
+                    calls+=1;throw URLError(code)
+                } as Int
+            }
+            #expect(calls==1)
+        }
+    }
+
+    @Test func transientUploadRetriesAndCancellationDoesNotRetry() async throws {
+        var calls=0
+        let result=try await RailwayMigrationCommitPolicy.retryStage(delay:{_ in}) {
+            calls+=1
+            if calls==1{throw URLError(.networkConnectionLost)}
+            if calls==2{throw RailwayError.http(503,nil,nil)}
+            return 42
+        }
+        #expect(result==42)
+        #expect(calls==3)
+        calls=0
+        await #expect(throws:RailwayError.http(422,nil,nil)) {
+            _ = try await RailwayMigrationCommitPolicy.retryStage(delay:{_ in}) {
+                calls+=1;throw RailwayError.http(422,nil,nil)
+            } as Int
+        }
+        #expect(calls==1)
+        calls=0
+        await #expect(throws:CancellationError.self) {
+            _ = try await RailwayMigrationCommitPolicy.retryStage(delay:{_ in}) {
+                calls+=1;throw CancellationError()
+            } as Int
+        }
+        #expect(calls==1)
+        calls=0
+        await #expect(throws:URLError.self) {
+            _ = try await RailwayMigrationCommitPolicy.retryStage(delay:{_ in}) {
+                calls+=1;throw URLError(.networkConnectionLost)
+            } as Int
+        }
+        #expect(calls==4)
+    }
+
     @Test func precommitFailureReleasesFenceAndRetainsLegacySource() async throws {
         let (_,database,owner,space)=try fixture()
         let log=try RailwayMigrationLogStore(database:database,libraryID:database.libraryID)
@@ -101,5 +154,45 @@ struct RailwayMigrationCutoverTests {
         try SpaceRepository(database:database).rename(id:space,title:"Retained edit")
         #expect(try SpaceRepository(database:database).space(id:space)?.title=="Retained edit")
         #expect(await destination.commits==0)
+    }
+}
+
+nonisolated private final class TLSBrokenConnectionFixture:URLProtocol,@unchecked Sendable {
+    override class func canInit(with request:URLRequest)->Bool{true}
+    override class func canonicalRequest(for request:URLRequest)->URLRequest{request}
+    override func startLoading(){client?.urlProtocol(self,didFailWithError:URLError(.secureConnectionFailed))}
+    override func stopLoading(){}
+}
+nonisolated private final class TLSFreshConnectionFixture:URLProtocol,@unchecked Sendable {
+    override class func canInit(with request:URLRequest)->Bool{true}
+    override class func canonicalRequest(for request:URLRequest)->URLRequest{request}
+    override func startLoading(){
+        let response=HTTPURLResponse(url:request.url!,statusCode:200,httpVersion:"HTTP/1.1",headerFields:["Content-Type":"application/json"])!
+        client?.urlProtocol(self,didReceive:response,cacheStoragePolicy:.notAllowed)
+        client?.urlProtocol(self,didLoad:Data("{}".utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading(){}
+}
+nonisolated private final class TLSConnectionFactoryFixture:@unchecked Sendable {
+    private let lock=NSLock()
+    private var created=0
+    func make()->URLSession{
+        lock.lock();created+=1;let first=created==1;lock.unlock()
+        let config=URLSessionConfiguration.ephemeral
+        config.protocolClasses=first ? [TLSBrokenConnectionFixture.self] : [TLSFreshConnectionFixture.self]
+        return URLSession(configuration:config)
+    }
+    var count:Int{lock.lock();defer{lock.unlock()};return created}
+}
+extension RailwayMigrationCutoverTests {
+    @Test func badTLSRecordReplacesConnectionPoolBeforeRetry()async throws {
+        let fixture=TLSConnectionFactoryFixture()
+        let transport=try RailwayTransport(baseURL:URL(string:"https://fixture.invalid")!,sessionFactory:{fixture.make()})
+        let result=try await RailwayMigrationCommitPolicy.retryStage(delay:{_ in}) {
+            try await transport.send("POST",["rows"],body:.object(["rows":.array([.string("fixture")])]))
+        }
+        #expect(result.status==200)
+        #expect(fixture.count==2)
     }
 }

@@ -20,16 +20,24 @@ actor RailwayMigrationHTTPDestination:RailwayMigrationDestination {
     private func path(_ id:String,_ action:String?=nil)->[String]{
         ["internal","sync",nativeTransactions ? "records":"migrations",id]+(action.map{[$0]} ?? [])
     }
+    private func retryRequest<T:Decodable & Sendable>(_ type:T.Type,_ method:String,_ path:[String],body:RailwayJSON?=nil)async throws->T {
+        let original=try await account.binding()
+        return try await RailwayMigrationCommitPolicy.retryStage {
+            let current=try await account.binding()
+            guard current.ownerKey==original.ownerKey,current.deviceID==original.deviceID,current.libraryID==original.libraryID else{throw RailwayError.accountMismatch}
+            return try await account.request(type,method,path,body:body,using:transport)
+        }
+    }
     func begin(id:String,libraryID:String,manifest:RailwayMigrationManifest)async throws{
         let binding=try await account.binding()
         guard binding.libraryID==libraryID else{throw RailwayError.accountMismatch}
-        _ = try await account.request(MigrationStageResult.self,"POST",path(id,"begin"),body:RailwayJSON.from(manifest))
+        _ = try await retryRequest(MigrationStageResult.self,"POST",path(id,"begin"),body:RailwayJSON.from(manifest))
     }
     func stageRows(id:String,rows:[RailwayMigrationRow])async throws{
         // Hash the exact canonical encoded bytes, not a reserialized server JSON object.
         var batch:[RailwayJSON]=[],size=0
         func send(_ values:[RailwayJSON])async throws{
-            _ = try await account.request(MigrationStageResult.self,"POST",path(id,"rows"),body:.object(["rows":.array(values)]))
+            _ = try await retryRequest(MigrationStageResult.self,"POST",path(id,"rows"),body:.object(["rows":.array(values)]))
         }
         for row in rows{
             let bytes=try RailwayJSON.encoder.encode(row)
@@ -46,14 +54,28 @@ actor RailwayMigrationHTTPDestination:RailwayMigrationDestination {
         let (file,type)=try RailwayFileIntegrity.multipart(source:source,filename:asset.path,mime:"application/octet-stream",directory:stagingDirectory)
         defer{try? FileManager.default.removeItem(at:file)}
         let encoded=try RailwayJSON.encoder.encode(asset).base64EncodedString()
-        let response=try await transport.upload(path(id,"assets"),query:[.init(name:"manifest",value:encoded)],token:account.token(),bodyFile:file,contentType:type)
+        let original=try await account.binding()
+        let uploadPath=path(id,"assets")
+        let query=[URLQueryItem(name:"manifest",value:encoded)]
+        let response=try await RailwayMigrationCommitPolicy.retryStage {
+            try Task.checkCancellation()
+            let current=try await account.binding()
+            guard current.ownerKey==original.ownerKey,current.deviceID==original.deviceID,current.libraryID==original.libraryID else{throw RailwayError.accountMismatch}
+            do{return try await transport.upload(uploadPath,query:query,token:account.token(),bodyFile:file,contentType:type)}
+            catch RailwayError.http(401,_,_){
+                return try await transport.upload(uploadPath,query:query,token:account.token(forceRefresh:true),bodyFile:file,contentType:type)
+            }
+        }
+        try Task.checkCancellation()
+        let current=try await account.binding()
+        guard current.ownerKey==original.ownerKey,current.deviceID==original.deviceID,current.libraryID==original.libraryID else{throw RailwayError.accountMismatch}
         _ = try JSONDecoder().decode(MigrationStageResult.self,from:response.data)
     }
     func verifyAndCommit(id:String,expected:RailwayMigrationManifest)async throws->RailwayMigrationReceipt{
-        try await account.request(RailwayMigrationReceipt.self,"POST",path(id,"commit"),body:RailwayJSON.from(expected))
+        try await retryRequest(RailwayMigrationReceipt.self,"POST",path(id,"commit"),body:RailwayJSON.from(expected))
     }
     func status(id:String)async throws->RailwayMigrationReceipt?{
-        do{return try await account.request(MigrationStatusEnvelope.self,"GET",path(id)).receipt}
+        do{return try await retryRequest(MigrationStatusEnvelope.self,"GET",path(id)).receipt}
         catch RailwayError.http(404,"migration_not_found",_){return nil}
     }
 }

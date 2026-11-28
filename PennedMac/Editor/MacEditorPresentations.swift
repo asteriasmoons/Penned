@@ -72,6 +72,23 @@ struct MacEditorPresentations: ViewModifier {
                     try await model.saveHeadingLabel(request, settings: settings, text: text)
                 }.frame(width: 540, height: 650)
             }
+            .sheet(item: editorRequest($model.moodBarSettingsRequest)) { request in
+                let documentID = model.documentID
+                MoodBarSettingsSheet(request: request, session: model.session, canEdit: {
+                    workspace.activeEditor === model && !locked && model.documentID == documentID &&
+                        model.moodBarSettingsRequest?.id == request.id
+                }).frame(width: 520, height: 660)
+            }
+            .sheet(item: editorRequest($model.existingEventPickerRequest)) { request in
+                let documentID = model.documentID
+                ExistingEventPickerSheet(session: model.session, canInsertEvent: {
+                    workspace.activeEditor === model && !locked && model.documentID == documentID &&
+                        model.existingEventPickerRequest?.id == request.id
+                }).frame(width: 620, height: 650)
+            }
+            .sheet(item: editorRequest($model.linkedCalendarEventRequest)) { request in
+                LinkedCalendarEventDetailPresentation(request: request).frame(width: 620, height: 700)
+            }
             .sheet(item: $model.calloutColorRequest) { request in
                 MacBlockColorSheet(title: "Callout Color", initial: request.color, customOnly: true) { color in
                     if let id = request.blockID { model.session.updateCalloutColor(blockID: id, color: color) }
@@ -82,7 +99,10 @@ struct MacEditorPresentations: ViewModifier {
             }
             .sheet(item: $collection) { collectionSheet($0).frame(minWidth: 540, idealHeight: 650) }
             .onChange(of: locked) { _, isLocked in
-                if isLocked { model.iconCalloutSettingsRequest = nil }
+                if isLocked {
+                    model.iconCalloutSettingsRequest = nil
+                    clearSharedBlockRequests()
+                }
             }
             .onChange(of: workspace.activeID) { _, _ in
                 model.taskHistoryRequest = nil
@@ -90,6 +110,7 @@ struct MacEditorPresentations: ViewModifier {
                 model.iconCalloutSettingsRequest = nil
                 model.washiTapeRequest = nil
                 model.headingLabelSettingsRequest = nil
+                clearSharedBlockRequests()
             }
             .onChange(of: workspace.activeTab.location.documentID) { _, id in
                 if id != model.documentID {
@@ -99,6 +120,7 @@ struct MacEditorPresentations: ViewModifier {
                     model.iconCalloutSettingsRequest = nil
                     model.washiTapeRequest = nil
                     model.headingLabelSettingsRequest = nil
+                    clearSharedBlockRequests()
                 }
             }
             .onReceive(model.$collectionEditorRequest) { request in
@@ -158,6 +180,19 @@ struct MacEditorPresentations: ViewModifier {
             .macAlert("Editor", isPresented: Binding(get: { model.errorMessage != nil }, set: { if !$0 { model.errorMessage = nil } })) {
                 Button("OK") { model.errorMessage = nil }
             } message: { Text(model.errorMessage ?? "") }
+    }
+    private func editorRequest<Request>(_ request: Binding<Request?>) -> Binding<Request?> {
+        Binding(get: { workspace.activeEditor === model && !locked ? request.wrappedValue : nil },
+                set: { request.wrappedValue = $0 })
+    }
+    private func clearSharedBlockRequests() {
+        model.moodBarSettingsRequest = nil
+        model.linkedCalendarEventRequest = nil
+        if model.existingEventPickerRequest != nil {
+            model.existingEventPickerRequest = nil
+            if model.session.isReady, !model.session.isLoadingDocument,
+               model.session.renderedDocumentID == model.documentID { model.session.cancelExistingEventPicker() }
+        }
     }
     private func openPage(_ id: String) {
         workspace.perform { let document = try environment.documents.requireDocument(id: id); try await workspace.open(document) }

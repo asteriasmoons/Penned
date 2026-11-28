@@ -25,7 +25,7 @@ nonisolated enum RailwayGRDBConversion {
         case "timestamptz":guard let s=value.string else{throw RailwayError.invalidResponse};return try RailwayJSON.date(s).databaseValue
         case "bytea":
             if let s=value.string{
-                if s.hasPrefix("\\\\x"){
+                if s.hasPrefix("\\x"){
                     let hex=Array(s.dropFirst(2));guard hex.count%2==0 else{throw RailwayError.invalidResponse}
                     var bytes=Data()
                     for i in stride(from:0,to:hex.count,by:2){guard let byte=UInt8(String(hex[i...i+1]),radix:16)else{throw RailwayError.invalidResponse};bytes.append(byte)}

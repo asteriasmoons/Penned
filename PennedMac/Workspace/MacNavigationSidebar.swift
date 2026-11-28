@@ -39,7 +39,7 @@ struct MacNavigationSidebar: View {
                             ForEach(environment.overview.favorites) { document in
                                 Button { workspace.perform { try await workspace.open(document) } } label: {
                                     HStack(spacing: 9) {
-                                        LibraryDocumentPreview(document: document, fixedAspectRatio: 0.72, showsStar: false, cornerRadius: 2)
+                                        LibraryDocumentCell(summary: document, fixedAspectRatio: 0.72, showsStar: false, cornerRadius: 2)
                                             .frame(width: 20, height: 28).accessibilityHidden(true)
                                         Text(document.title).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
                                     }.padding(.horizontal, 8).frame(minHeight: 36).contentShape(Rectangle())
@@ -107,7 +107,7 @@ struct MacNavigationSidebar: View {
                 }
                 Button { navigate(.allDocuments, folder: folder.id) } label: {
                     rowLabel(folder.title, icon: folder.icon ?? "linesfolderfill", selected: workspace.activeTab.location.folderID == folder.id,
-                        count: FolderHierarchy(folders: environment.overview.folders).itemCount(in: folder.id, documents: environment.overview.all))
+                        count: FolderHierarchy(folders: environment.overview.folders).itemCount(in: folder.id, documentCountsByFolder: environment.overview.documentCountsByFolder))
                 }
             }.padding(.leading, CGFloat(depth) * 12)
                 .contextMenu {

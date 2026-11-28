@@ -250,7 +250,11 @@ final class MobileBlockDragGesture: UILongPressGestureRecognizer, UIGestureRecog
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
         if let touch = touches.first, let window = webView?.window { finger = touch.location(in: window) }
-        if let contact, !contact.recognized { contact.reason = "released-before-hold" }
+        if let contact, !contact.recognized, state == .possible {
+            contact.reason = "released-before-hold"
+            trace("native-contact-ended", contact, "recognized=false")
+            close(contact, finish: false, reason: contact.reason)
+        }
         super.touchesEnded(touches, with: event)
     }
 

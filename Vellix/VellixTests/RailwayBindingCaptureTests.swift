@@ -68,8 +68,8 @@ struct RailwayBindingCaptureTests {
         #expect(try pending().last?.package.rows.first?.payload?["title"]?.string=="Root-scoped edit")
     }
 
-    @Test func automaticMigrationRemainsGated() {
-        #expect(!PennedCloudRollout.automaticMigrationEnabled)
+    @Test func automaticMigrationEnabledWithSafetyGates() {
+        #expect(PennedCloudRollout.automaticMigrationEnabled)
         #expect(!PennedCloudRollout.shouldMigrate(enabled:false,accountReady:true,legacy:true,fenced:false,hasEditor:false))
         #expect(!PennedCloudRollout.shouldMigrate(enabled:true,accountReady:false,legacy:true,fenced:false,hasEditor:false))
         #expect(!PennedCloudRollout.shouldMigrate(enabled:true,accountReady:true,legacy:true,fenced:false,hasEditor:true))

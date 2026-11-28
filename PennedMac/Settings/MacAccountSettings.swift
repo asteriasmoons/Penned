@@ -39,7 +39,7 @@ struct MacAccountSettings: View {
                     Text("Sign in to Penned").font(.headline)
                     Text("Use your existing account to access its document library.").foregroundStyle(.secondary)
                 }
-                Button(accounts.currentUser == nil ? "Sign In" : "Add Account") {
+                Button(accounts.currentUser == nil ? "Sign In" : (accounts.savedAccountChoices.isEmpty ? "Add Account" : "Switch or Add Account")) {
                     perform { try await app.prepareAccountChange(); signingIn = true }
                 }.disabled(accounts.accountContainer == nil)
                 if !accounts.savedAccounts.isEmpty {
@@ -52,7 +52,10 @@ struct MacAccountSettings: View {
                             HStack {
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text(user.displayName ?? user.providerName + " Account")
-                                    Text(user.authenticationEmail ?? user.email ?? user.providerName).font(.caption).foregroundStyle(.secondary)
+                                    Text(user.isApple ? "Sign in with Apple · Existing library" : "Email · Existing library").font(.caption).foregroundStyle(.secondary)
+                                    if let email = user.authenticationEmail ?? user.email {
+                                        Text(email).font(.caption).foregroundStyle(.secondary)
+                                    }
                                 }
                                 Spacer()
                                 if user.identity == accounts.currentAccountIdentity { LibraryIcon(name: "checkwavy", size: 18) }

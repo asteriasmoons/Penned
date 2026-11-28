@@ -163,7 +163,7 @@ private struct MacSpaceSettings: View {
                         }
                         Spacer(minLength: 0)
                     }
-                    MacSettingsRow(label: "Documents", value: environment.overview.all.count.formatted())
+                    MacSettingsRow(label: "Documents", value: environment.overview.documentCount.formatted())
                     Button("Edit Name, Description & Image") { environment.spaceSheet = .edit(space) }.buttonStyle(MacSettingsButtonStyle())
                 }
                 Text("Danger Zone").font(.system(size: 13, weight: .heavy, design: .rounded)).padding(.top, 12)

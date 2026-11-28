@@ -20,6 +20,7 @@ final class LibraryWorkspace: ObservableObject {
     private var store: AttachmentStore?
     private var request = UUID()
     private var transition: Task<Void, Never>?
+    private var automaticUpgradeMonitor:Task<Void,Never>?
     private var synchronizer: LibrarySyncEngine?
     private let railwayRuntime = RailwayWorkspaceRuntime()
     @Published private(set) var migrationInProgress=false
@@ -27,7 +28,9 @@ final class LibraryWorkspace: ObservableObject {
         guard !usesLocalLibrary,let environment,environment.database.isAccessible,
               !environment.database.isInMemory,identity?.libraryOwnerKey==currentOwner(),
               currentOwner() != nil,!migrationInProgress else{return false}
-        return syncRoute == .legacy || ((try? RailwayMigrationFence.held(database:environment.database)) == true)
+        guard syncRoute != .railway else{return false}
+        return syncRoute == .legacy || ((try? RailwayMigrationFence.held(database:environment.database)) == true) ||
+            ((try? PennedCloudRollout.isRetired(database:environment.database,libraryID:environment.database.libraryID)) == true)
     }
 
     weak var railwayAccount: RailwayNativeAccountBinding?
@@ -95,6 +98,7 @@ final class LibraryWorkspace: ObservableObject {
     }
 
     func activate(_ identity: AccountIdentity?, local: Bool? = nil, force: Bool = false, assigningLocalLibrary: Bool = true) async {
+        automaticUpgradeMonitor?.cancel();automaticUpgradeMonitor=nil
         let token = UUID(); request = token
         isSwitching = true
         let previous = transition
@@ -196,6 +200,7 @@ final class LibraryWorkspace: ObservableObject {
             self.identity = identity
             if local != nil { preferences.set(useLocal, forKey: key) }
             errorMessage = nil
+            startAutomaticUpgradeMonitor(token:token)
             if !defersStartupServices {
                 Task { [weak self] in
                     guard let self, self.request == token else { return }
@@ -215,6 +220,16 @@ final class LibraryWorkspace: ObservableObject {
               startedServicesFor != request else { return }
         let token = request
         startedServicesFor = token
+        // Authentication can finish before the library opens; recheck the
+        // already-connected session instead of waiting for another publisher event.
+        defer {
+            if request==token {
+                Task { [weak self] in
+                    guard let self,self.request==token,!self.isSwitching else{return}
+                    await self.prepareAutomaticCloudMigration()
+                }
+            }
+        }
         // Reminders and descriptors are independent of CloudKit availability.
         environment.taskNotifications.refreshAfterOpening()
         environment.startDescriptorBackfill()
@@ -344,6 +359,27 @@ final class LibraryWorkspace: ObservableObject {
         }
     }
 
+    private func verifyLegacyProvider(_ storage:LibrarySyncStore)async throws {
+        guard currentOwner()==storage.ownerKey,let environment,
+              environment.database.libraryID==storage.libraryID else{throw LibraryError.wrongOwner}
+        let token=request
+        if try PennedCloudRollout.isRetired(database:environment.database,libraryID:storage.libraryID){throw LibrarySyncError.cloudRetired}
+        guard let railwayAccount else{throw LibrarySyncError.cloudVerificationUnavailable}
+        let status:RailwaySyncStatus
+        do {
+            let client=try railwayAccount.client()
+            guard let session=try await railwayAccount.restore(),session.ownerKey==storage.ownerKey else{throw LibrarySyncError.cloudVerificationUnavailable}
+            status=try await RailwaySyncAPI(account:client).status()
+        }catch is CancellationError{throw CancellationError()}
+        catch{throw LibrarySyncError.cloudVerificationUnavailable}
+        guard request==token,self.environment === environment,currentOwner()==storage.ownerKey else{throw CancellationError()}
+        guard let retired=status.legacyMigrationCommitted else{throw LibrarySyncError.cloudVerificationUnavailable}
+        if retired{
+            try PennedCloudRollout.recordRetirement(database:environment.database,ownerKey:storage.ownerKey)
+            throw LibrarySyncError.cloudRetired
+        }
+    }
+
     private func startSync(migrationPreparation:Bool=false) async {
         guard !isSwitching,syncControl==nil,(!migrationInProgress || migrationPreparation) else{return}
         let route=syncRoute
@@ -392,6 +428,9 @@ final class LibraryWorkspace: ObservableObject {
                 currentOwner: { [weak self] in
                     guard self?.environment?.database.libraryID == storage.libraryID else { return nil }
                     return self?.currentOwner()
+                }, verifyLegacyProvider:{ [weak self] in
+                    guard let self else{throw CancellationError()}
+                    try await self.verifyLegacyProvider(storage)
                 }, resumeImportsOn: editorChanged, importChanges: { [weak environment] apply in
                     guard let environment else { throw LibraryError.staleWorkspace }
                     return try await environment.importAutomaticLibraryChanges(apply)
@@ -462,25 +501,55 @@ final class LibraryWorkspace: ObservableObject {
     }
 
     func cloudSessionChanged(_ libraryID:String?) async {
+        PennedMigrationDiagnostics.shared.record("cloud_session_gate",fields:["workspaceReady":environment != nil,"switching":isSwitching,"authenticated":libraryID != nil,"ownerPresent":currentOwner() != nil,"matchesWorkspace":libraryID != nil && libraryID==environment?.database.libraryID,"route":String(describing:syncRoute)])
         guard let environment,!isSwitching,environment.database.isAccessible,
               let owner=currentOwner(),environment.database.libraryID==RailwayAccountSession.libraryID(ownerKey:owner) else{return}
         if syncRoute == .railway {
             await railwayRuntime.stop()
             if libraryID==environment.database.libraryID{await startSync()}
         }else if libraryID==environment.database.libraryID{
+            if let storage=try? syncStore(){
+                do{try await verifyLegacyProvider(storage)}
+                catch LibrarySyncError.cloudRetired{
+                    await stopSync()
+                    reportRailway(.init(message:"Adopting your existing Penned Cloud library…"))
+                }catch{}
+            }
             await prepareAutomaticCloudMigration()
         }
     }
 
+    // The authentication publisher is not a retry mechanism. Reevaluate on
+    // editor close, network recovery, and after interrupted verification even
+    // if the application remains in the same workspace.
+    private func startAutomaticUpgradeMonitor(token:UUID){
+        automaticUpgradeMonitor?.cancel()
+        automaticUpgradeMonitor=Task{[weak self] in
+            while !Task.isCancelled{
+                guard let self,self.request==token else{return}
+                if !self.isSwitching,(self.syncRoute == .railway || self.syncRoute == .local){return}
+                if !self.isSwitching{await self.prepareAutomaticCloudMigration()}
+                do{try await Task.sleep(for:.seconds(20))}catch{return}
+            }
+        }
+    }
+
     private func prepareAutomaticCloudMigration()async{
+        let route=syncRoute
+        let ready=environment.map{railwayAccount?.connectedLibraryID==$0.database.libraryID} ?? false
+        let editor=environment.map{!$0.librarySyncProtection().isEmpty} ?? false
+        let fenced=environment.map{(try? RailwayMigrationFence.held(database:$0.database)) == true} ?? false
+        PennedMigrationDiagnostics.shared.record("migration_gate",fields:["enabled":PennedCloudRollout.automaticMigrationEnabled,"route":String(describing:route),"authenticated":ready,"editorOpen":editor,"eligible":canPrepareRailwayMigration,"inProgress":migrationInProgress,"fenced":fenced,"switching":isSwitching,"workspaceReady":environment != nil,"localLibrary":usesLocalLibrary,"syncControlActive":syncControl != nil,"ownerMatches":identity?.libraryOwnerKey != nil && identity?.libraryOwnerKey==currentOwner()])
+        print("[Penned Cloud Migration] gate enabled=\(PennedCloudRollout.automaticMigrationEnabled) route=\(route) authenticated=\(ready) editorOpen=\(editor) eligible=\(canPrepareRailwayMigration) inProgress=\(migrationInProgress)")
         guard let environment,let owner=currentOwner(),canPrepareRailwayMigration,
               PennedCloudRollout.shouldMigrate(enabled:PennedCloudRollout.automaticMigrationEnabled,
                 accountReady:railwayAccount?.connectedLibraryID==environment.database.libraryID,
-                legacy:syncRoute == .legacy,
+                legacy:syncRoute == .legacy || ((try? PennedCloudRollout.isRetired(database:environment.database,libraryID:environment.database.libraryID)) == true),
                 fenced:(try? RailwayMigrationFence.held(database:environment.database)) == true,
                 hasEditor:!environment.librarySyncProtection().isEmpty),
               owner==identity?.libraryOwnerKey else{return}
-        do{try await migrateToRailway(confirmed:true)}catch{/* Retry on subsequent safe lifecycle events. */}
+        print("[Penned Cloud Migration] automatic migration starting")
+        do{try await migrateToRailway(confirmed:true)}catch{PennedCloudRollout.traceFailure(error)}
     }
 
     func synchronize(retry: Bool = false, restoreCloud: Bool = false) async {
@@ -520,8 +589,7 @@ final class LibraryWorkspace: ObservableObject {
         await startSync()
     }
 
-    // Development-only cutover entrypoint until the full native migration and
-    // physical-device suite has passed. Never triggered by normal app launch.
+    // Automatic cutover entrypoint; all ownership and verification gates apply.
     private func migrateToRailway(confirmed:Bool) async throws {
         guard PennedCloudRollout.automaticMigrationEnabled,confirmed,canPrepareRailwayMigration,!isSwitching,syncControl==nil,
               let environment,let store,let owner=identity?.libraryOwnerKey,
@@ -540,6 +608,35 @@ final class LibraryWorkspace: ObservableObject {
             _ = try await railwayAccount.bind(to:database)
             try current()
             let log=try RailwayMigrationLogStore(database:database,libraryID:database.libraryID)
+            let status=try await RailwayMigrationCommitPolicy.retryStage{try await RailwaySyncAPI(account:account).status()}
+            try current()
+            guard let retired=status.legacyMigrationCommitted else{throw RailwayError.migrationNotVerified}
+            if retired {
+                guard let receipt=status.legacyMigrationReceipt,receipt.libraryID==database.libraryID,receipt.verified,receipt.status=="applied" else{throw RailwayError.migrationNotVerified}
+                try PennedCloudRollout.recordRetirement(database:database,ownerKey:owner)
+                // Recover this device's own lost commit normally; all other
+                // devices adopt the server's committed library.
+                if try log.state()?.migrationID != receipt.migrationID {
+                    await stopSync()
+                    try current()
+                    let binding=try await account.binding()
+                    let journal=try RailwayJournal(database:database,libraryID:database.libraryID,deviceID:binding.deviceID,applier:RailwayGRDBRows(deviceID:binding.deviceID,editorProtected:{_,_ in false}))
+                    let snapshot=try await RailwaySecondaryAdoption.fetchSnapshot(account:account,journal:journal,receipt:receipt)
+                    let assets=try await RailwaySecondaryAdoption.fetchAssets(account:account,libraryID:database.libraryID,deviceID:binding.deviceID)
+                    try current()
+                    try await environment.prepareForWorkspaceNavigation()
+                    try current()
+                    guard environment.librarySyncProtection().isEmpty else{throw RailwayError.staleCheckpoint}
+                    let storage=try database.railwayCaptureStorage()
+                    let recovery=storage.staging.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Recovery",isDirectory:true).appendingPathComponent(database.libraryID,isDirectory:true)
+                    try RailwaySecondaryAdoption.complete(database:database,ownerKey:owner,deviceID:binding.deviceID,receipt:receipt,snapshot:snapshot,remoteAssets:assets,attachments:store,staging:storage.staging,recovery:recovery)
+                    migrationInProgress=false
+                    syncMessage="Existing Penned Cloud library adopted. Synchronizing this device…"
+                    refreshSyncStatus()
+                    await startSync()
+                    return
+                }
+            }else if try PennedCloudRollout.isRetired(database:database,libraryID:database.libraryID){throw RailwayError.migrationNotVerified}
             let transport=try RailwayTransport(baseURL:URL(string:"https://api.penned.im")!)
             let storage=try database.railwayCaptureStorage()
             let stage=storage.staging.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Migration",isDirectory:true).appendingPathComponent(database.libraryID,isDirectory:true)
@@ -634,7 +731,14 @@ final class LibraryWorkspace: ObservableObject {
         try update()
     }
 
-    func recoveryRevisions() throws -> [LibrarySyncConflict] { try syncStore().conflicts() }
+    private func recoveryStore()throws->LibrarySyncStore{
+        if syncRoute == .legacy{return try syncStore()}
+        guard syncRoute == .railway,let root,let owner=identity?.libraryOwnerKey,currentOwner()==owner,
+              let environment,environment.database.isAccessible,environment.database.libraryID==LibraryRecord.accountID(ownerKey:owner) else{throw LibraryError.wrongOwner}
+        // These methods access only the local archive; never start CloudKit.
+        return LibrarySyncStore(database:root,libraryID:environment.database.libraryID,ownerKey:owner,cloudAccountID:"local-recovery")
+    }
+    func recoveryRevisions() throws -> [LibrarySyncConflict] { try recoveryStore().conflicts() }
     /// Restore only one tracked reminder's configuration. Keep the current
     /// document, task text, completion state, and all other blocks untouched.
     func recoverTask(_ revision: LibrarySyncConflict, blockID: String) async throws {
@@ -644,7 +748,7 @@ final class LibraryWorkspace: ObservableObject {
               let archived = try DocumentTaskIndex.contexts(in: oldJSON)
                 .first(where: { $0.blockID == blockID }),
               let metadata = archived.metadata else { throw DocumentTaskError.missingTask }
-        let storage = try syncStore()
+        let storage = try recoveryStore()
         guard let environment, environment.database.libraryID == storage.libraryID else {
             throw LibraryError.wrongOwner
         }
@@ -680,7 +784,7 @@ final class LibraryWorkspace: ObservableObject {
     }
 
     func recover(_ revision: LibrarySyncConflict) async throws {
-        let storage = try syncStore()
+        let storage = try recoveryStore()
         guard let environment, environment.database.libraryID == storage.libraryID else { throw LibraryError.wrongOwner }
         try await environment.importLibraryChanges { try storage.recover(conflictID: revision.id); return [] }
         refreshSyncStatus()

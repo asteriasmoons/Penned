@@ -1523,7 +1523,9 @@ focus/model/native placement is left alone.
 
 Passive contact observations distinguish short stationary taps from movement,
 cancelled contacts, and holds; they do not prevent touch defaults, claim gesture
-ownership, dispatch on touchstart, or change selection/drag recognizers. The
+ownership, dispatch on touchstart, or change selection/drag recognizers. Grid
+Card body taps now additionally recover directly on touch-end, as documented
+below. The
 existing block-selection mode, consumed-selection-click, active reorder/transfer,
 composition, native text-range, multi-click, noneditable control, hidden-content,
 placeholder protection, and calendar-panel checks remain in effect.
@@ -1549,7 +1551,8 @@ at each event, including contact end before later click processing.
 Document text, titles, and image data are not logged.
 
 - `contact-ended` without `tap-received`: a stationary contact reached the DOM,
-  but no matching click reached the recovery handler.
+  but no matching click reached the recovery handler. Grid Card body taps now
+  enter recovery directly with `source=touchend` rather than requiring that click.
 - `contact-cancelled`: native/browser gesture delivery cancelled the contact.
 - `tap-received`: the click reached the handler before generic click processing.
 - `tap-skipped`: includes the exact exclusion, such as `native-text-range`,
@@ -1567,3 +1570,261 @@ simulators, or app launches were run. First-tap success and preservation of
 physical-device text-selection, scrolling, and keyboard behavior remain to be
 confirmed on the iPhone; the instrumentation makes remaining failures attributable
 instead of treating a focus callback as proof of a visible cursor.
+
+## Grid Card Body Tap and Released-Hold Cleanup
+
+### Physical-Device Evidence
+
+The supplied complete `[Penned Caret]` and `[Penned Drag]` logs for document
+`205839AF-5F29-43B5-8FB2-DE4979931A78` showed:
+
+- Body contacts reached JavaScript as `blockType=gridCard`; native arming succeeded.
+- The editor reported loaded, presented, editable, and outside block-selection mode.
+- Short contacts of 115, 98, and 65 ms ended with `focused=false`,
+  `nativeInside=false`, and the same previous model selection, 1842 through 1884.
+- There were no `tap-received`, `tap-skipped`, or caret-reconciliation events.
+  The existing recovery depended on a later click reaching its editor-target path.
+- The first contact activated text suppression at 124 ms, but later short contacts
+  failed without activating it. Suppression was not a sufficient explanation for
+  all failures.
+- Native release of the first unrecognized hold left its JavaScript owner pending.
+  The next touch had to replace that old contact. The short contacts' native reset
+  occurred about 300 ms after their DOM ends; that reset time was not their actual
+  physical press duration.
+
+These facts establish a missing tap-to-edit recovery path and stale pending-contact
+cleanup. They do not identify the internal WebKit mechanism that omitted or
+redirected the compatibility click. No claim is made that Grid Card content was
+non-editable in its schema, that a hold lifted, or that selection mode was active.
+
+### Corrections
+
+- `Vellix/Editor/MobileEditorInteractions.swift`: a completed Grid Card body touch
+  now calls the existing caret recovery synchronously from the real `touchend`.
+  It uses the release coordinates, existing visible-text/model hit testing, exact
+  text selection, and synchronous `view.focus()`. It does not insert paragraphs,
+  synthesize a click, delay focus, or wait for native IPC. Non-Grid Card targets
+  retain their existing click-based recovery.
+- The new touch-end path rejects movement beyond the existing 8-point tap
+  tolerance, contacts longer than the existing 320 ms tap limit, cancellation,
+  rapid follow-up taps reserved for native multi-tap selection, selection mode
+  at contact start or release, active selection gestures, text ranges, composition,
+  reorder/transfer ownership, protected text, and controls/non-editable content.
+  Grid Card icon and title/header handling are unchanged; the icon still opens
+  settings with one tap.
+- Touch-end remains passive and propagates normally. A subsequent single click
+  for a recovered contact is consumed only when its text position, native caret,
+  and focus already agree; otherwise existing click recovery remains available.
+  Native multi-clicks and text ranges are not consumed by that deduplication.
+- `Vellix/Editor/MobileBlockDragAndDrop.swift`: the new `finishTextTap(event)` entry
+  reuses the existing identifier-matched `endContact` path before body hit testing
+  and focusing. This releases pending suppression even if plugin-view rebinding
+  changed window-listener order. It cannot initiate a drag or take over an active
+  one, and it does not call the selection engine's cancellation methods.
+- `Vellix/Editor/MobileBlockDragGesture.swift`: an unrecognized hold still in
+  `.possible` is closed directly from native `touchesEnded`. The existing close
+  guard prevents a later recognizer reset from issuing cleanup twice. Recognized
+  drags retain their existing finish/cancel handling.
+- JavaScript `releaseHold` now ends a matching pending contact on
+  `released-before-hold`, even without a DOM terminal event. Token/contact checks
+  reject stale releases, including releases arriving while a newer DOM contact
+  has not yet acquired its native token. Released tokens still reject late arm
+  requests. A flag permits a late, matching DOM end to perform the original tap
+  classification without keeping the released hold alive or handling that end
+  twice. Cleanup neither blurs the editor nor clears its caret.
+
+### Diagnostics and Device Confirmation
+
+Existing prefixes remain automatically available in normal iOS DEBUG runs:
+
+- `[Penned Caret]`: `tap-received`, `tap-skipped`, `tap-reconciled`,
+  `tap-already-ready`, `tap-verified`, and `tap-not-ready` now include
+  `source=touchend` or `source=click`. A Grid Card tap no longer needs a click to
+  reach these events. `tap-click-deduplicated` identifies an already-recovered
+  compatibility click.
+- `[Penned Drag]`: `native-contact-ended` identifies native finger release before
+  hold recognition. `pending-contact-ended` identifies pending cleanup when DOM
+  ending delivery was missing or late. `native-hold-released` now records `down`
+  and `domEnded`; a released contact must not remain down. Stale cleanup reports
+  `stale-hold-release-discarded reason=contact-mismatch`.
+
+For an ordinary body tap requiring recovery, expect `contact-ended`, then
+`tap-received source=touchend`, `tap-reconciled source=touchend`, and
+`tap-verified source=touchend`, or a specific rejection/not-ready reason. Native
+cleanup may interleave and must not blur or move that caret. A `tap-verified`
+event confirms DOM/model caret agreement, not actual keyboard visibility.
+
+On iPhone, confirm first-tap keyboard/caret activation and actual typing, icon
+settings on one tap, native text multi-tap selection, normal scrolling, swipe
+selection, continuous upward/downward drag selection, and individual/group lifts
+after the unchanged 1.5-second hold. Include a released hold followed immediately
+by another tap to check stale cleanup. None of those physical-device outcomes is
+claimed as verified by this implementation.
+
+Selection registry/range calculations, auto-scrolling, recognizer priority and
+failure dependencies, hold duration, the 120 ms text guard, previews, drop
+destinations, nested transfers, structural transactions, undo/redo, autosave,
+document readiness/navigation, shared editor assets, and backend/synchronization
+are unchanged. These mobile host scripts require no editor-bundle rebuild.
+Only source/diff review and whitespace checks were performed. No builds, tests,
+compilation checks, simulators, or app launches were run.
+
+### Follow-Up: Recovery Entry Guard Bypassed on Device
+
+The next complete device trace (browser timestamps `1795837760477` through
+`1795837768559`) still showed no editing activation. It did show the new native
+`native-contact-ended` at 64-114 ms, followed by ordinary DOM tap classification
+and native release, rather than waiting for reset roughly 300 ms later. There
+was no successful block lift, selection-mode entry, or text suppression in those
+short attempts. Native cleanup alone was not the cursor fix.
+
+Caret logging still stopped at `contact-ended`, without even
+`tap-received source=touchend`. The first implementation had retained two silent
+entry assumptions: the original touch-end target had to match
+`.penned-grid-card > .vellix-callout-text`, and it had to remain an Element inside
+the editor. Consequently, direct recovery was never reaching its logged path in
+this trace. The logs did not contain the original target's identity/connectivity,
+so they do not establish which assumption failed or prove DOM replacement as the
+runtime cause.
+
+`MobileEditorInteractions.swift` no longer uses that body-wrapper prefilter.
+Every completed, uncancelled editor contact enters the diagnostic path; the new
+recovery itself still applies only to Grid Card text. It resolves the live element
+at the actual release coordinates, then requires a visible editable text block
+whose ProseMirror ancestry contains `gridCard`. When the initial contact supplied
+a Grid Card ID, the resolved card must have that same ID, and its current model
+DOM must contain the live hit. The ordinary non-Grid click path is unchanged.
+
+This avoids treating an original touch target as the current editable body.
+The [Touch Events specification](https://www.w3.org/TR/touch-events/#the-touchend-event)
+ties touch-end targeting to the contact's initial target, not a fresh hit test.
+The installed ProseMirror `posAtCoords` implementation in
+`penned-editor/node_modules/prosemirror-view/src/domcoords.ts` uses coordinate
+hit testing to map the current rendered DOM back to the document. Neither source
+establishes that a particular Penned touch target was replaced; the diagnostics
+below now distinguish that possibility from wrapper/header targeting.
+
+To protect the header, the contact records whether it began on a control or
+non-editable surface. A later live body hit cannot convert that contact into
+typing. All existing movement, duration, multi-tap, selection, composition, and
+drag exclusions remain. No new paragraph or model content is created.
+
+Additional `[Penned Caret]` evidence now includes:
+
+- `controller-installed revision=grid-body-live-hit-v2`: a one-time marker that
+  identifies this revised host script in the running WebView.
+- `contact-ended`: original target tag, `targetConnected`, `targetInside`,
+  `bodyTarget`, and `gridAtStart`.
+- `tap-received source=touchend`: live/original tags, `originalConnected`,
+  `originalInside`, `originalHeader`, `targetHeader`, `controlAtStart`,
+  `viewConnected`, and `targetChanged`, before target eligibility returns.
+- `tap-grid-body-resolved`: the validated Grid Card ID and exact model text
+  position, before caret placement.
+- Explicit rejection reasons: `release-point-outside-editor`,
+  `not-grid-card-contact`, `release-text-outside-grid-card`, and
+  `grid-card-contact-mismatch`, in addition to the existing exclusions.
+- `tap-error`: an unexpected touch-end recovery exception's type, without
+  document text or arbitrary error content.
+
+`TipTapEditorSession.swift` also now permits `down`, `domEnded`, and
+`awaitingDOMEnd` through its fixed scalar Drag diagnostic allowlist. Their absence
+from the previous console trace was a native logging omission, not proof that an
+older JavaScript controller was loaded. Boolean Drag fields print as numbers, so
+a completed contact is represented by `down=0`.
+
+This follow-up changes only mobile caret targeting, diagnostics, and this report.
+The previous native cleanup correction is retained. The selection engine, drag
+implementation, scrolling, hold duration, Grid Card header/settings behavior,
+shared editor bundle, and synchronization are not changed by this follow-up.
+No builds, tests, compilation checks, or device runs were performed. The failed
+device result is recorded as failed; the revised targeting still needs physical
+iPhone confirmation. No `npm run build` is required for these host-script changes.
+
+### Grid Card Empty-Area Insertion Parity
+
+The user confirmed that live-target recovery restored existing-text cursor
+placement and the keyboard, but tapping blank editable space in a Grid Card still
+did not insert a paragraph. Empty-area taps outside cards continued to work. The
+requirement covers every valid empty editable area, not only paragraph-to-paragraph
+gaps: before content, between any supported child blocks, and beneath the last block.
+
+Source inspection identified three connected causes:
+
+1. Mobile recovery required an existing visible textblock (`textAtTap`) and a
+   resolved text position with Grid Card ancestry. A blank insertion boundary is
+   not necessarily an existing text position. Recovery returned with
+   `not-visible-editable-text-use-existing-gap-handler` rather than inserting.
+2. The existing `insertParagraphFromEmptySurface` path ran on `click`. The Grid
+   Card touch correction bypassed the unreliable click only for text, leaving
+   empty areas dependent on that same missing event. Paragraph padding could
+   also be classified as text before the shared gap engine got a chance to run.
+3. Grid Card minimum height belongs to the outer card, not its text wrapper.
+   Coordinates in unused card space can map to a nearby outer-document position
+   or no text position. Candidate boundaries therefore need an explicit card scope.
+
+#### Shared Insertion, Not a Separate Paragraph Implementation
+
+`penned-editor/src/caret-slots.js` adds an optional `within` container position to
+the existing `blockGapAtPoint`. Its default, unscoped path retains the previous
+candidate ordering and geometry. Scoped calls keep candidate positions inside
+the requested container and add all its direct child boundaries as a fallback
+when coordinate hit testing lands elsewhere or returns no result.
+
+The new `placeGridCardCaretInGap` validates the live card, expected card ID,
+editable body region below the header, visibility, controls, protected content,
+and paragraph insertion capability. It then calls that same `blockGapAtPoint`
+and unchanged `placeCaretInSlot`. Paragraph IDs, adjacent empty-paragraph reuse,
+temporary-unused-slot cleanup, pointer selection, focus, history behavior, autosave,
+and persistence therefore follow the existing editor mechanism. It does not create
+an unrelated top-level paragraph, pixel spacer, or series of blank lines.
+
+`penned-editor/src/editor.js` exposes this synchronous path through the new
+`editor.storage.pennedGridCardCaret.placeGap` hook, guarded against selection,
+active selection gestures, reorder ownership, and transfers. It does not modify
+`insertParagraphFromEmptySurface`, its listeners, or its top-level fallback.
+
+`Vellix/Editor/MobileEditorInteractions.swift` calls the hook on a validated short
+Grid Card body touch before the text-box check. A non-gap continues through the
+successful existing-text correction. A handled gap places its caret synchronously
+inside the card and records the resulting position/document for a matching late
+compatibility click. That click reuses the recovered caret instead of inserting a
+second paragraph. Another contact, changed document, different card, text range,
+multi-tap, scrolling, selection, held contact, or control does not use that shortcut.
+Caret application and one-frame diagnostics are shared between the two recovery
+paths; no retry or timed refocus was added.
+
+#### Diagnostics and Delivery
+
+The script marker is now `[Penned Caret]` with
+`event=controller-installed revision=grid-body-gaps-v3`. Gap recovery reports
+`tap-grid-gap-inserted` or `tap-grid-gap-reused`, including the card ID, paragraph
+ID, and expected caret position, followed by `tap-verified` or `tap-not-ready`.
+`tap-grid-gap-click-deduplicated` identifies a matching compatibility click.
+`tap-grid-gap-unavailable reason=editor-bundle-update-required` identifies a host
+running against an editor bundle that does not yet contain the new hook. Existing
+text and gesture rejection events remain available. A touch with neither a valid
+gap nor visible editable text reports `no-grid-gap-or-visible-editable-text`
+rather than incorrectly claiming that a later click will recover it. No document
+text is logged.
+
+Added source regression cases in `penned-editor/tests/paragraph-gap-runtime.test.js`
+cover card gaps before/between/below content, non-paragraph neighbors, nested cards,
+wrong/missing coordinate hits, empty-paragraph reuse, unchanged neighbors and marks,
+typing/undo/redo/serialization, control/header/read-only exclusions, wrong-card
+rejection, and the unchanged unscoped document gap path. The new cases use the
+real caret-slot helpers and ProseMirror plugins with controlled DOM geometry;
+they do not establish physical iPhone keyboard or touch behavior.
+
+**Unlike the preceding host-only changes, this change requires rebuilding the
+shared editor bundle:** run `npm run build` in
+`/Users/asteriasmoons/Desktop/penned-editor`, then build/run Penned from Xcode.
+The build script already syncs its output to `Vellix/VellixEditor.bundle`.
+No generated bundle files were manually edited or regenerated during this task.
+The unrelated existing Book insertion source changes were preserved.
+
+Only source/diff and whitespace checks were performed. No builds, tests,
+compilation checks, simulators, or app launches were run. Selection/range math,
+scrolling, drag-and-drop, native recognizers, hold duration, header actions,
+document opening/readiness, and backend/synchronization are unchanged. The user
+confirmed existing-text editing; the new empty-area behavior still requires
+device confirmation after the editor bundle and native host are both updated.

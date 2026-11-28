@@ -42,6 +42,7 @@ struct SignInView: View {
                 if emailFlow {
                     emailFields
                 } else {
+                    savedAccountOptions
                     appleButton
                     Button { emailFlow = true; errorText = nil } label: {
                         Label { Text("Continue with Email") } icon: { LibraryIcon(name: "luvmail", size: 22) }
@@ -60,6 +61,7 @@ struct SignInView: View {
         }
         .scrollBounceBehavior(.basedOnSize)
         .pennedSheet(title: emailFlow ? "Continue with Email" : "Sign In", close: { cancelEmail(); dismiss() })
+        .onAppear { appState.reloadAccounts() }
         .onDisappear { cancelEmail() }
         .task {
             defer { preparingApple=false }
@@ -68,6 +70,56 @@ struct SignInView: View {
             }
         }
 
+    }
+
+    @ViewBuilder private var savedAccountOptions: some View {
+        if !appState.savedAccountChoices.isEmpty {
+            VStack(alignment: .leading, spacing: VellixSpacing.sm) {
+                Text("Saved Accounts").font(.headline)
+                ForEach(appState.savedAccountChoices, id: \.persistentModelID) { user in
+                    Button { resumeSavedAccount(user) } label: {
+                        HStack(spacing: VellixSpacing.md) {
+                            LibraryIcon(name: "profilewavy", size: 24)
+                            VStack(alignment: .leading, spacing: VellixSpacing.xs) {
+                                Text(user.displayName ?? user.authenticationEmail ?? user.email ?? user.providerName + " Account")
+                                    .foregroundStyle(VellixSurface.ink)
+                                Text(user.isApple ? "Sign in with Apple · Existing library" : "Email · Existing library")
+                                    .font(.footnote).foregroundStyle(.secondary)
+                            }.frame(maxWidth: .infinity, alignment: .leading)
+                            Text("Continue").font(.footnote).foregroundStyle(VellixSurface.violet)
+                        }.padding(VellixSpacing.md).pennedSheetField()
+                    }.buttonStyle(.plain).disabled(isSigningIn || appState.isWorking)
+                }
+            }
+            Text("Or sign in with another account").font(.footnote).foregroundStyle(.secondary)
+        }
+    }
+
+    private func resumeSavedAccount(_ user: AuthUser) {
+        guard !isSigningIn, !appState.isWorking else { return }
+        errorText = nil
+        isSigningIn = true
+        emailTask = Task {
+            defer { isSigningIn = false }
+            do {
+                try await appState.activate(user)
+                guard !Task.isCancelled else { return }
+                dismiss()
+            } catch is CancellationError { return }
+            catch EmailAuthError.sessionExpired {
+                if let address = user.authenticationEmail {
+                    emailAddress = address
+                    emailFlow = true
+                    errorText = "Sign in again to restore this saved email account."
+                } else {
+                    errorText = "Sign in again using the original email address."
+                }
+            } catch {
+                errorText = user.isApple
+                    ? "Could not restore this saved Apple account. Try Continue with Apple to verify your original account again."
+                    : error.localizedDescription
+            }
+        }
     }
 
     private var appleButton: some View {
